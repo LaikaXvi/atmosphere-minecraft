@@ -389,7 +389,7 @@ public final class JvmContainerBridge {
 
     private String formatReturnValue(String label, Object val) {
         if (val == null) return label + " -> null";
-        if (val instanceof Number || val instanceof Boolean || val instanceof CharSequence || val instanceof Enum<?>) {
+        if (val instanceof Number || val instanceof Boolean || val instanceof String || val instanceof Character || val instanceof Enum<?>) {
             return label + " -> " + val;
         }
         String handle = storeHandle(val);
