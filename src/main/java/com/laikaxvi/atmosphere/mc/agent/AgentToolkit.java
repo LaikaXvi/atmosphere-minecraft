@@ -7,6 +7,7 @@ import com.google.gson.JsonParser;
 import com.laikaxvi.atmosphere.mc.core.AgentMemoryStore;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereLog;
+import com.laikaxvi.atmosphere.mc.core.ThoughtChainHelper;
 import com.laikaxvi.atmosphere.mc.jvm.JvmContainerBridge;
 import com.laikaxvi.atmosphere.mc.player.AtmospherePlayerEntity;
 import net.minecraft.commands.CommandSourceStack;
@@ -154,6 +155,8 @@ public final class AgentToolkit {
                 Map.of("seconds", prop("integer", "Seconds until next cycle (0 for immediate)"), "minutes", prop("integer", "Optional minutes if seconds omitted"), "reason", prop("string", "Note for next cycle")), List.of()));
         arr.add(fn("go_to_sleep", "Enter restful sleep for a chosen number of minutes (pauses background cycles until waking or spoken to).",
                 Map.of("minutes", prop("integer", "Minutes to sleep (1-720)"), "reason", prop("string", "Why you're resting")), List.of()));
+        arr.add(fn("logic_chain", "Decompose multi-thought messages or multi-step goals into an ordered logic chain (`Premise/Thought -> Action/Inference -> Status`) so you execute step-by-step without repeating yourself or spiraling.",
+                Map.of("goal", prop("string", "Core objective"), "chain", arrayProp("Ordered list of {id, thought, action, status} logic links"), "complete_id", prop("string", "Optional link ID to mark done and advance")), List.of()));
 
         return arr;
     }
@@ -192,6 +195,7 @@ public final class AgentToolkit {
             sb.append("- You have direct access to the entire Minecraft Java 21 container via `jvm_inspect_container`, `jvm_inspect_class`, `jvm_access_member`, and `jvm_eval_java`.\n");
         }
         sb.append("- Keep spoken chat messages natural, concise, and legible (no raw JSON dumps or terminal noise in public chat).\n");
+        sb.append(ThoughtChainHelper.systemCognitiveProtocol());
 
         if (includeCompatXmlHint) {
             sb.append("\nEmit tool calls using: <tool_call>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</tool_call>\n");
@@ -244,9 +248,9 @@ public final class AgentToolkit {
                     p.getController().moveTo(x, y, z, sp);
                     return String.format(Locale.US, "Moving toward (%.1f, %.1f, %.1f) [sprint=%s].", x, y, z, sp);
                 }));
-                case "mc_follow_player" -> new ToolResult(true, requirePlayerOnServer(p ->
-                        p.getController().followPlayer(optStr(a, "player", ""), optDouble(a, "distance", 3.0))));
-                case "mc_stop_movement" -> new ToolResult(true, requirePlayerOnServer(p -> {
+                case "mc_follow_player", "mc_follow" -> new ToolResult(true, requirePlayerOnServer(p ->
+                        p.getController().followPlayer(optStr(a, "player", optStr(a, "name", "")), optDouble(a, "distance", 3.0))));
+                case "mc_stop_movement", "mc_stop" -> new ToolResult(true, requirePlayerOnServer(p -> {
                     p.getController().stopMovement();
                     return "Movement stopped at " + p.blockPosition().toShortString() + ".";
                 }));
@@ -254,17 +258,21 @@ public final class AgentToolkit {
                     p.getController().lookAt(optDouble(a, "x", p.getX()), optDouble(a, "y", p.getEyeY()), optDouble(a, "z", p.getZ()));
                     return "Looking toward target.";
                 }));
-                case "mc_mine_block" -> new ToolResult(true, requirePlayerOnServer(p ->
-                        p.getController().mineBlock(optInt(a, "x", p.getBlockX()), optInt(a, "y", p.getBlockY()), optInt(a, "z", p.getBlockZ()))));
-                case "mc_place_block" -> new ToolResult(true, requirePlayerOnServer(p ->
+                case "mc_mine_block", "mc_mine" -> new ToolResult(true, requirePlayerOnServer(p -> {
+                    if (a.has("x") && a.has("y") && a.has("z")) {
+                        return p.getController().mineBlock(optInt(a, "x", p.getBlockX()), optInt(a, "y", p.getBlockY()), optInt(a, "z", p.getBlockZ()));
+                    }
+                    return p.getController().mineBlocksByQuery(optStr(a, "block", optStr(a, "item", "")), optInt(a, "count", 1));
+                }));
+                case "mc_place_block", "mc_place" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().placeBlock(optInt(a, "x", p.getBlockX()), optInt(a, "y", p.getBlockY()), optInt(a, "z", p.getBlockZ()),
                                 optStr(a, "block", optStr(a, "item", "")))));
-                case "mc_craft_item" -> new ToolResult(true, requirePlayerOnServer(p ->
-                        p.getController().craftItem(optStr(a, "item", ""), optInt(a, "times", 1))));
-                case "mc_equip_item" -> new ToolResult(true, requirePlayerOnServer(p ->
+                case "mc_craft_item", "mc_craft" -> new ToolResult(true, requirePlayerOnServer(p ->
+                        p.getController().craftItem(optStr(a, "item", ""), optInt(a, "times", optInt(a, "count", 1)))));
+                case "mc_equip_item", "mc_equip" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().equipItemOrArmor(optStr(a, "item", ""))));
-                case "mc_eat_food" -> new ToolResult(true, requirePlayerOnServer(p -> p.getController().eatFood()));
-                case "mc_attack_entity" -> new ToolResult(true, requirePlayerOnServer(p ->
+                case "mc_eat_food", "mc_eat" -> new ToolResult(true, requirePlayerOnServer(p -> p.getController().eatFood()));
+                case "mc_attack_entity", "mc_attack" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().attackEntity(optInt(a, "entity_id", -1), optStr(a, "target", ""))));
                 case "mc_interact_block" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().interactBlock(optInt(a, "x", p.getBlockX()), optInt(a, "y", p.getBlockY()), optInt(a, "z", p.getBlockZ()))));
@@ -343,6 +351,10 @@ public final class AgentToolkit {
                     memoryStore.enterSleep(mins, reason, System.currentTimeMillis());
                     yield new ToolResult(true, "Entered sleep for ~" + mins + "m (" + reason + ").");
                 }
+                case "logic_chain", "think_chain", "plan_thoughts" -> new ToolResult(
+                        true,
+                        ThoughtChainHelper.executeLogicChainTool(memoryStore.getWorkspaceDir(), a)
+                );
                 default -> new ToolResult(false, "Unknown tool: " + name);
             };
         } catch (Exception e) {

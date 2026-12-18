@@ -371,6 +371,64 @@ public final class PlayerActionController {
                 : "Could not break " + blockId + " at [" + x + ", " + y + ", " + z + "] (unbreakable or protected).";
     }
 
+    /**
+     * Scans within 16 blocks for blocks matching `blockQuery` (e.g. "oak_log", "log", "coal_ore", "stone")
+     * and mines up to `count` blocks in reach, or walks toward the nearest match if > 6m away.
+     */
+    public String mineBlocksByQuery(String blockQuery, int count) {
+        String q = blockQuery == null ? "" : blockQuery.trim().toLowerCase(Locale.ROOT).replace("minecraft:", "");
+        if (q.isEmpty()) {
+            return "Provide either block='oak_log' or explicit x, y, z coordinates for mc_mine_block.";
+        }
+        int targetCount = Math.max(1, Math.min(16, count));
+        ServerLevel level = self.serverLevel();
+        BlockPos center = self.blockPosition();
+        List<BlockPos> matches = new ArrayList<>();
+        for (int dy = -4; dy <= 7; dy++) {
+            for (int dx = -16; dx <= 16; dx++) {
+                for (int dz = -16; dz <= 16; dz++) {
+                    BlockPos bp = center.offset(dx, dy, dz);
+                    BlockState bs = level.getBlockState(bp);
+                    if (bs.isAir()) continue;
+                    String id = BuiltInRegistries.BLOCK.getKey(bs.getBlock()).getPath().toLowerCase(Locale.ROOT);
+                    if (id.equals(q) || id.contains(q)) {
+                        matches.add(bp.immutable());
+                    }
+                }
+            }
+        }
+        if (matches.isEmpty()) {
+            return "No blocks matching '" + q + "' found within 16 blocks of " + center.toShortString() + ".";
+        }
+        matches.sort(Comparator.comparingDouble(bp -> self.distanceToSqr(bp.getX() + 0.5, bp.getY() + 0.5, bp.getZ() + 0.5)));
+        BlockPos first = matches.get(0);
+        double firstDist = Math.sqrt(self.distanceToSqr(first.getX() + 0.5, first.getY() + 0.5, first.getZ() + 0.5));
+        if (firstDist > 6.0) {
+            moveTo(first.getX() + 0.5, first.getY(), first.getZ() + 0.5, true);
+            return String.format(Locale.US, "Nearest '%s' is at [%d, %d, %d] (%.1fm away) — walking there now; call mc_mine_block again once in range.",
+                    q, first.getX(), first.getY(), first.getZ(), firstDist);
+        }
+        int mined = 0;
+        List<String> coords = new ArrayList<>();
+        for (BlockPos bp : matches) {
+            if (mined >= targetCount) break;
+            double d = Math.sqrt(self.distanceToSqr(bp.getX() + 0.5, bp.getY() + 0.5, bp.getZ() + 0.5));
+            if (d > 6.0) break;
+            String res = mineBlock(bp.getX(), bp.getY(), bp.getZ());
+            if (res.startsWith("Mined ")) {
+                mined++;
+                coords.add("[" + bp.getX() + "," + bp.getY() + "," + bp.getZ() + "]");
+            }
+        }
+        if (mined < targetCount && matches.size() > mined) {
+            BlockPos next = matches.get(mined);
+            moveTo(next.getX() + 0.5, next.getY(), next.getZ() + 0.5, true);
+            return "Mined " + mined + " '" + q + "' at " + String.join(", ", coords)
+                    + "; walking toward next match at [" + next.getX() + ", " + next.getY() + ", " + next.getZ() + "].";
+        }
+        return "Mined " + mined + " '" + q + "' block(s) at " + String.join(", ", coords) + " and collected drops.";
+    }
+
     private void selectBestToolFor(BlockState state) {
         Inventory inv = self.getInventory();
         int bestSlot = inv.selected;

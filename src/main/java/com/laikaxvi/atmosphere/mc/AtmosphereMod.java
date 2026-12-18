@@ -6,6 +6,7 @@ import com.laikaxvi.atmosphere.mc.agent.ContinuousAutonomyLoop;
 import com.laikaxvi.atmosphere.mc.core.AgentMemoryStore;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereLog;
+import com.laikaxvi.atmosphere.mc.core.MinecraftBridgeLink;
 import com.laikaxvi.atmosphere.mc.core.PairingResolver;
 import com.laikaxvi.atmosphere.mc.jvm.JvmContainerBridge;
 import com.laikaxvi.atmosphere.mc.player.AtmospherePlayerEntity;
@@ -53,9 +54,12 @@ public final class AtmosphereMod implements ModInitializer {
     private AgentToolkit toolkit;
     private AtmosphereAgentEngine engine;
     private ContinuousAutonomyLoop autonomyLoop;
+    private MinecraftBridgeLink bridgeLink;
 
     private volatile MinecraftServer activeServer;
     private volatile AtmospherePlayerEntity embodiedPlayer;
+    private volatile String lastBroadcastLine = "";
+    private volatile long lastBroadcastAtMs = 0L;
 
     public static AtmosphereMod getInstance() {
         return instance;
@@ -79,6 +83,14 @@ public final class AtmosphereMod implements ModInitializer {
                 this::broadcastBotChat
         );
         this.engine = new AtmosphereAgentEngine(config, toolkit);
+        this.bridgeLink = new MinecraftBridgeLink(
+                config,
+                toolkit,
+                () -> activeServer,
+                this::resolveLivePlayer,
+                this::broadcastBotChat
+        );
+        this.engine.setLiveBridgeActiveSupplier(this.bridgeLink::isBridgeActive);
         this.autonomyLoop = new ContinuousAutonomyLoop(
                 config,
                 memoryStore,
@@ -86,6 +98,7 @@ public final class AtmosphereMod implements ModInitializer {
                 this::resolveLivePlayer,
                 this::broadcastBotChat
         );
+        this.autonomyLoop.setBridgeLink(this.bridgeLink);
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
             registerCommands(dispatcher, "atmosphere");
@@ -94,6 +107,7 @@ public final class AtmosphereMod implements ModInitializer {
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             this.activeServer = server;
+            this.bridgeLink.start();
             this.autonomyLoop.start();
             if (config.autoSpawnPlayer && server.isDedicatedServer()) {
                 BlockPos sp = server.overworld().getSharedSpawnPos();
@@ -104,6 +118,7 @@ public final class AtmosphereMod implements ModInitializer {
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             this.autonomyLoop.stop();
+            this.bridgeLink.stop();
             this.embodiedPlayer = null;
             this.activeServer = null;
         });
@@ -125,8 +140,10 @@ public final class AtmosphereMod implements ModInitializer {
 
         ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
             if (sender instanceof AtmospherePlayerEntity) return;
-            String text = message.signedContent().trim();
+            String signed = message.signedContent() == null ? "" : message.signedContent().trim();
+            String text = !signed.isEmpty() ? signed : message.decoratedContent().getString().trim();
             if (text.isEmpty() || text.startsWith("/")) return;
+            if (!config.hasAnyBackendReady()) return;
 
             String botName = config.playerName == null ? "Atmosphere" : config.playerName;
             boolean mentioned = text.toLowerCase(Locale.ROOT).contains(botName.toLowerCase(Locale.ROOT))
@@ -179,7 +196,14 @@ public final class AtmosphereMod implements ModInitializer {
     private void broadcastBotChat(String rawText) {
         MinecraftServer srv = this.activeServer;
         if (srv == null || rawText == null || rawText.isBlank()) return;
-        String clean = AgentMemoryStore.normalizeLegibleFormatting(rawText);
+        String clean = AgentMemoryStore.normalizeLegibleFormatting(rawText).trim();
+        if (clean.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        if (clean.equals(this.lastBroadcastLine) && (now - this.lastBroadcastAtMs) < 4_000L) {
+            return;
+        }
+        this.lastBroadcastLine = clean;
+        this.lastBroadcastAtMs = now;
         String name = config.playerName == null || config.playerName.isBlank() ? "Atmosphere" : config.playerName;
         srv.execute(() -> {
             for (String paragraph : clean.split("\n\n+")) {
@@ -263,10 +287,16 @@ public final class AtmosphereMod implements ModInitializer {
                                     config.worldName = rw.name();
                                     config.backendMode = "world";
                                     config.save();
-                                    src.getServer().execute(() -> src.sendSuccess(() -> Component.literal(
-                                            "[Atmosphere] Paired to World '" + rw.name() + "' (" + rw.endpointUrl() + ")!")
-                                            .withStyle(ChatFormatting.GREEN), false));
-                                    autonomyLoop.triggerImmediateCheck(500L);
+                                    bridgeLink.notifyReconfigured();
+                                    src.getServer().execute(() -> {
+                                        if (config.autoSpawnPlayer && resolveLivePlayer() == null) {
+                                            spawnEmbodiedPlayer(src.getServer(), src.getLevel(), src.getPosition().add(1.8, 0.0, 1.8), src);
+                                        }
+                                        src.sendSuccess(() -> Component.literal(
+                                                "[Atmosphere] Paired & linked HTTPBridge to World '" + rw.name() + "' (" + rw.endpointUrl() + ")! Type in chat to talk together.")
+                                                .withStyle(ChatFormatting.GREEN), false);
+                                    });
+                                    autonomyLoop.triggerImmediateCheck(800L);
                                 } catch (Exception e) {
                                     src.getServer().execute(() -> src.sendFailure(Component.literal(
                                             "[Atmosphere] Pairing failed: " + e.getMessage())));
@@ -384,7 +414,8 @@ public final class AtmosphereMod implements ModInitializer {
                 bot.getHealth(), bot.getFoodData().getFoodLevel(), bot.getController().activeActivitySummary())
                 : "NOT SPAWNED (run `/atm spawn`)";
         String backendInfo = config.isWorldModeActive()
-                ? ("Paired World: " + config.worldName + " (" + config.worldEndpoint + ")")
+                ? ("Paired World: " + config.worldName + " (" + config.worldEndpoint + ") | HTTPBridge: "
+                        + (bridgeLink != null && bridgeLink.isBridgeActive() ? "CONNECTED" : "CONNECTING/FALLBACK"))
                 : ("Standalone: " + config.apiBaseUrl + " | Key: " + (config.apiKey.isBlank() ? "unset" : "configured") + " | Model: " + (config.model.isBlank() ? "auto" : config.model));
         String msg = "[Atmosphere Status]\n"
                 + "• Body: " + bodyInfo + "\n"

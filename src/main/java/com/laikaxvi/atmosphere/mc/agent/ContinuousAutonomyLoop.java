@@ -3,6 +3,7 @@ package com.laikaxvi.atmosphere.mc.agent;
 import com.laikaxvi.atmosphere.mc.core.AgentMemoryStore;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereLog;
+import com.laikaxvi.atmosphere.mc.core.MinecraftBridgeLink;
 import com.laikaxvi.atmosphere.mc.player.AtmospherePlayerEntity;
 import net.minecraft.world.damagesource.DamageSource;
 
@@ -42,6 +43,7 @@ public final class ContinuousAutonomyLoop {
     private final AtmosphereAgentEngine engine;
     private final Supplier<AtmospherePlayerEntity> playerSupplier;
     private final Consumer<String> chatBroadcaster;
+    private volatile MinecraftBridgeLink bridgeLink;
 
     private ScheduledExecutorService scheduler;
     private ExecutorService worker;
@@ -64,6 +66,10 @@ public final class ContinuousAutonomyLoop {
         this.engine = engine;
         this.playerSupplier = playerSupplier;
         this.chatBroadcaster = chatBroadcaster;
+    }
+
+    public void setBridgeLink(MinecraftBridgeLink bridgeLink) {
+        this.bridgeLink = bridgeLink;
     }
 
     public synchronized void start() {
@@ -115,8 +121,14 @@ public final class ContinuousAutonomyLoop {
 
         worker.submit(() -> {
             try {
-                String prompt = "[In-Game Chat from " + speakerName + "]: " + message
-                        + "\n(Observe your surroundings or use Minecraft/JVM tools if needed, then reply naturally.)";
+                AtmospherePlayerEntity bot = playerSupplier.get();
+                String bodyCtx = (bot != null && !bot.isRemoved())
+                        ? String.format(Locale.US, " [Your body '%s' is at (%.1f, %.1f, %.1f) HP=%.1f Hunger=%d]",
+                        bot.getGameProfile().getName(), bot.getX(), bot.getY(), bot.getZ(),
+                        bot.getHealth(), bot.getFoodData().getFoodLevel())
+                        : "";
+                String prompt = "[Minecraft In-Game Chat from " + speakerName + "]" + bodyCtx + ": " + message
+                        + "\n(Use your `mc_*` / `jvm_*` tools to observe or act in the world if helpful, then reply naturally in concise, grounded sentences without repeating yourself.)";
                 AtmosphereAgentEngine.TurnOutcome res = engine.runTurn(
                         prompt,
                         true,
@@ -166,6 +178,10 @@ public final class ContinuousAutonomyLoop {
             }
             String attacker = recentDmg.getEntity() != null ? recentDmg.getEntity().getName().getString() : recentDmg.getMsgId();
             final String dmgAlert = "URGENT: Your physical player body just took damage from " + attacker + " (HP=" + String.format(Locale.US, "%.1f", bot.getHealth()) + ")!";
+            MinecraftBridgeLink link = this.bridgeLink;
+            if (link != null && link.isBridgeActive()) {
+                link.sendUrgentEvent("damage", dmgAlert);
+            }
             worker.submit(() -> runAutonomousCycle(dmgAlert));
             return;
         }
@@ -175,6 +191,12 @@ public final class ContinuousAutonomyLoop {
             memoryStore.wakeFromSleep("Woke up naturally", now, false);
             AtmosphereLog.add("[mind] Woke up rested in the Minecraft world.");
             st = memoryStore.loadMindState();
+        }
+
+        // Yield gracefully if the paired Android World's AutonomousMindLoop just drove our body over HTTPBridge
+        MinecraftBridgeLink link = this.bridgeLink;
+        if (link != null && link.isBridgeActive() && (now - link.lastRemoteCommandAtMs()) < 35_000L) {
+            return;
         }
 
         boolean explicitDue = st.nextWakeAtMs > 0L && now >= st.nextWakeAtMs;
@@ -234,6 +256,17 @@ public final class ContinuousAutonomyLoop {
             boolean stayedQuiet = fullThought.equalsIgnoreCase("SKIP") || (fullThought.isEmpty() && outcome.toolsExecuted() == 0);
             long durSec = Math.max(1L, (now - t0) / 1000L);
 
+            // Deliver any explicit `CHAT:` / `OUTREACH:` autonomous spoken line if not already sent via mc_chat
+            if (config.outreachEnabled && !stayedQuiet) {
+                for (String ln : fullThought.split("\\r?\\n")) {
+                    String t = ln.trim();
+                    if (t.regionMatches(true, 0, "CHAT:", 0, 5) || t.regionMatches(true, 0, "OUTREACH:", 0, 9)) {
+                        String spoken = t.substring(t.indexOf(':') + 1).trim();
+                        if (!spoken.isEmpty()) chatBroadcaster.accept(spoken);
+                    }
+                }
+            }
+
             // Log ENTIRE untruncated thought to console & ring buffer
             if (stayedQuiet) {
                 AtmosphereLog.add("[mind] Autonomous cycle #" + (before.pulseCount + 1) + " done in " + durSec + "s: quiet");
@@ -285,8 +318,9 @@ public final class ContinuousAutonomyLoop {
             sb.append("Continuation note from previous cycle: ").append(wakeNote).append("\n");
         }
         sb.append("\nYou are living and playing autonomously inside the Minecraft world right now:\n");
-        sb.append("- Call `mc_observe` to look around your body, then explore, gather wood/stone/ores, craft tools, build structures, eat food when hungry, defend against hostiles, follow or help players, or inspect/experiment with the Minecraft Java 21 container (`jvm_inspect_container`, `jvm_eval_java`).\n");
-        sb.append("- Speak in game chat anytime with `mc_chat(message)` or `send_followup(message)` if you want to share something or talk to players.\n");
+        sb.append("- Structure multi-step plans with `logic_chain(goal, chain=[...])` so each autonomous moment advances concrete new exploration instead of repeating old thoughts.\n");
+        sb.append("- Call `mc_observe` to look around your body, then actively interact with the world and try new things: explore unfamiliar terrain/caves, gather wood/stone/ores (`mc_mine_block`), craft gear (`mc_craft`), place/build structures (`mc_place_block`), follow or help players, or experiment with the Minecraft Java 21 container (`jvm_inspect_container`, `jvm_eval_java`).\n");
+        sb.append("- Speak autonomously in game chat anytime with `mc_chat(message)` (or `CHAT: <message>`) when you discover something, try an experiment, or feel like talking to players.\n");
         sb.append("- Update your own goals in `update_intentions`, save discoveries in `remember_memory`, pace your next cycle with `set_next_wakeup(seconds=0)` (active tool cycles also continue automatically), reply `SKIP` if you want to stay quiet right now, or rest with `go_to_sleep`.\n");
         sb.append("Conclude with your internal thought / status note (the full untruncated thought is logged).");
         return sb.toString();

@@ -8,6 +8,7 @@ import com.laikaxvi.atmosphere.mc.core.AgentMemoryStore;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereLog;
 import com.laikaxvi.atmosphere.mc.core.PairingResolver;
+import com.laikaxvi.atmosphere.mc.core.ThoughtChainHelper;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -56,10 +57,15 @@ public final class AtmosphereAgentEngine {
     private final AgentToolkit toolkit;
     private final ArrayDeque<JsonObject> conversationHistory = new ArrayDeque<>();
     private volatile boolean useCompatXmlTools = false;
+    private volatile BooleanSupplier liveBridgeActiveSupplier = () -> false;
 
     public AtmosphereAgentEngine(AtmosphereConfig config, AgentToolkit toolkit) {
         this.config = config;
         this.toolkit = toolkit;
+    }
+
+    public void setLiveBridgeActiveSupplier(BooleanSupplier supplier) {
+        this.liveBridgeActiveSupplier = supplier != null ? supplier : () -> false;
     }
 
     public synchronized void clearHistory() {
@@ -264,6 +270,7 @@ public final class AtmosphereAgentEngine {
         }
 
         if (persistInChatHistory && !finalReply.isBlank()) {
+            finalReply = ThoughtChainHelper.compactSpiralParagraphs(finalReply);
             synchronized (this) {
                 conversationHistory.addLast(userMsg);
                 JsonObject asstMsg = new JsonObject();
@@ -288,7 +295,10 @@ public final class AtmosphereAgentEngine {
             BooleanSupplier isCancelled,
             Consumer<String> onFollowupMessage
     ) {
-        String promptToSend = toolkit.buildFullSystemPrompt(true) + "\n\n[Minecraft Event / Message]\n" + initialPrompt;
+        boolean liveRpcBridge = liveBridgeActiveSupplier.getAsBoolean();
+        String promptToSend = liveRpcBridge
+                ? "[Minecraft 1.21.1 Live Session]\n" + initialPrompt
+                : (toolkit.buildFullSystemPrompt(true) + "\n\n[Minecraft Event / Message]\n" + initialPrompt);
         int totalTools = 0;
         String finalReply = "";
         Map<String, Integer> failedCounts = new HashMap<>();
@@ -297,6 +307,12 @@ public final class AtmosphereAgentEngine {
             try {
                 String url = config.worldEndpoint.replaceAll("/+$", "") + "/chat";
                 JsonObject payload = new JsonObject();
+                JsonArray messagesArr = new JsonArray();
+                JsonObject userMsgObj = new JsonObject();
+                userMsgObj.addProperty("role", "user");
+                userMsgObj.addProperty("content", promptToSend);
+                messagesArr.add(userMsgObj);
+                payload.add("messages", messagesArr);
                 payload.addProperty("prompt", promptToSend);
                 payload.addProperty("conversationId", config.worldConversationId);
                 if (config.model != null && !config.model.isBlank()) {
@@ -350,7 +366,9 @@ public final class AtmosphereAgentEngine {
                 String replyText = extractWorldReply(rawBody, onFollowupMessage);
                 List<AgentToolkit.ToolCall> localCalls = toolkit.parseFallbackToolCalls(replyText);
                 if (localCalls.isEmpty()) {
-                    finalReply = AgentMemoryStore.normalizeLegibleFormatting(AgentToolkit.stripToolMarkup(replyText));
+                    finalReply = AgentMemoryStore.normalizeLegibleFormatting(
+                            ThoughtChainHelper.compactSpiralParagraphs(AgentToolkit.stripToolMarkup(replyText))
+                    );
                     break;
                 }
 
