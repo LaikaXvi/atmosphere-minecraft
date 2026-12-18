@@ -6,9 +6,12 @@ import com.laikaxvi.atmosphere.mc.core.AgentMemoryStore;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.PairingResolver;
 import com.laikaxvi.atmosphere.mc.jvm.JvmContainerBridge;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -32,6 +35,64 @@ class AtmosphereMinecraftTest {
         PairingResolver.ResolvedWorld r2 = PairingResolver.resolve("https://demo.trycloudflare.com/pair#" + b64);
         assertEquals("https://demo.trycloudflare.com", r2.endpointUrl());
         assertEquals("sec_123", r2.token());
+
+        // Legacy agpair:// and two-line URL + Token format
+        PairingResolver.ResolvedWorld r3 = PairingResolver.resolve("agpair://" + b64);
+        assertEquals("https://demo.trycloudflare.com", r3.endpointUrl());
+        assertEquals("sec_123", r3.token());
+
+        PairingResolver.ResolvedWorld r4 = PairingResolver.resolve("https://win.example.com/chat\nToken: tok_win_99");
+        assertEquals("https://win.example.com", r4.endpointUrl());
+        assertEquals("tok_win_99", r4.token());
+
+        // Deterministic tunnel beacon topic matches PairingHelper.kt
+        String topic = PairingResolver.deriveTunnelBeaconTopic("sec_123");
+        assertTrue(topic.startsWith("atmsync-") && topic.length() == 32);
+    }
+
+    @Test
+    void pairingResolverRedeemsLiveWorldTicketJsonAndHtmlFallback() throws Exception {
+        HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        int port = srv.getAddress().getPort();
+        String worldBase = "http://127.0.0.1:" + port;
+        try {
+            srv.createContext("/p/tkt_json", ex -> {
+                String q = ex.getRequestURI().getQuery();
+                assertNotNull(q);
+                assertTrue(q.contains("format=json"), "PairingResolver must append ?format=json on ticket URLs");
+                byte[] body = ("{\"ok\":true,\"url\":\"" + worldBase + "/chat\",\"token\":\"tkt_secret\",\"name\":\"Test Android World\"}")
+                        .getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, body.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(body);
+                }
+            });
+            srv.createContext("/p/tkt_html", ex -> {
+                String json = "{\"url\":\"" + worldBase + "/chat\",\"token\":\"html_tok\",\"name\":\"HTML World\"}";
+                String b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(json.getBytes(StandardCharsets.UTF_8));
+                byte[] body = ("<html><body><div class='mono'>atmpair://" + b64 + "</div></body></html>")
+                        .getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "text/html");
+                ex.sendResponseHeaders(200, body.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(body);
+                }
+            });
+            srv.start();
+
+            PairingResolver.ResolvedWorld rw1 = PairingResolver.resolve(worldBase + "/p/tkt_json");
+            assertEquals(worldBase, rw1.endpointUrl());
+            assertEquals("tkt_secret", rw1.token());
+            assertEquals("Test Android World", rw1.name());
+
+            PairingResolver.ResolvedWorld rw2 = PairingResolver.resolveExpandedTarget(worldBase + "/p/tkt_html");
+            assertEquals(worldBase, rw2.endpointUrl());
+            assertEquals("html_tok", rw2.token());
+            assertEquals("HTML World", rw2.name());
+        } finally {
+            srv.stop(0);
+        }
     }
 
     @Test

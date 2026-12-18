@@ -1,31 +1,64 @@
 package com.laikaxvi.atmosphere.mc.core;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Resolves Atmosphere pairing payloads 1:1 with Android, Windows, and Slideout:
- *  - `atmpair://<base64url_json>`
- *  - `https://<host>/pair#<base64url_json>`
- *  - 6-character `spoo.me` short pairing codes (e.g. `A7K9P2`) or `/p/<ticket>` URLs
- *  - Raw `{ "url": "...", "token": "...", "name": "..." }` JSON
+ * Resolves Atmosphere pairing payloads 1:1 with Android (`PairingHelper.kt`), Windows (`AppModels.cs`),
+ * and Slideout (`sidebar-ui.js`):
+ *  - 6-character pairing codes across `ntfy.sh` (`atmpair-<code>` / `agpair-<code>`),
+ *    `spoo.me` (`/stats/<code>` + non-redirecting `Location` inspection so `/pair#<b64>` fragments are preserved),
+ *    `dpaste.org` (`/<code>/raw`), `is.gd`, and `da.gd` (case-tolerant for uppercase/lowercase input)
+ *  - Ticket redemption via `<host>/p/<ticket>?format=json` (with HTML `atmpair://` fallback)
+ *  - Offline `atmpair://<base64url>`, `agpair://<base64url>`, `https://<host>/pair#<base64url>`,
+ *    two-line `https://...` + `Token: ...`, `local` localhost discovery, and raw JSON payloads
+ *  - HMAC-SHA256 verified `atmsync-<sha256_24>` tunnel beacon recovery when Quick Tunnels rotate (`HTTP 530`)
  */
 public final class PairingResolver {
 
     public record ResolvedWorld(String endpointUrl, String token, String name) {}
 
-    private static final HttpClient HTTP = HttpClient.newBuilder()
+    private static final HttpClient HTTP_NO_REDIRECT = HttpClient.newBuilder()
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .connectTimeout(Duration.ofSeconds(8))
+            .build();
+
+    private static final HttpClient HTTP_FOLLOW = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
+
+    private static final Pattern P_ATM_URI = Pattern.compile("(?:atm|ag)pair://([A-Za-z0-9_\\-+/=]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern P_PAIR_FRAG = Pattern.compile("/pair#([A-Za-z0-9_\\-+/=]+)");
+    private static final Pattern P_TICKET_URL = Pattern.compile("https?://\\S+/p/[A-Za-z0-9_-]+(?:\\?\\S*)?");
+    private static final Pattern P_SPOO = Pattern.compile("(?:https?://)?(?:www\\.)?spoo\\.me/([A-Za-z0-9_-]{1,12})", Pattern.CASE_INSENSITIVE);
+    private static final Pattern P_DPASTE = Pattern.compile("(?:https?://)?(?:www\\.)?dpaste\\.org/([A-Za-z0-9_-]{1,12})", Pattern.CASE_INSENSITIVE);
+    private static final Pattern P_ISGD = Pattern.compile("(?:https?://)?(?:www\\.)?is\\.gd/([A-Za-z0-9_-]{1,12})", Pattern.CASE_INSENSITIVE);
+    private static final Pattern P_DAGD = Pattern.compile("(?:https?://)?(?:www\\.)?da\\.gd/([A-Za-z0-9_-]{1,12})", Pattern.CASE_INSENSITIVE);
+    private static final Pattern P_HINT_CODE = Pattern.compile(
+            "(?:pair\\s*code\\s*:|code\\s*:|wi-fi\\s*code\\s*[·:-]\\s*(?:type\\s+)?|type(?:\\s+code)?\\s+)\\s*([A-Za-z0-9]{4,8})\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern P_BARE_CODE = Pattern.compile("^[A-Za-z0-9_-]{4,10}$");
+    private static final Pattern P_HTTP_URL = Pattern.compile("https?://\\S+");
+    private static final Pattern P_TOKEN_LINE = Pattern.compile("Token:\\s*(\\S+)", Pattern.CASE_INSENSITIVE);
 
     private PairingResolver() {}
 
@@ -33,62 +66,416 @@ public final class PairingResolver {
         if (rawInput == null || rawInput.isBlank()) {
             throw new IllegalArgumentException("Empty pairing code or URL");
         }
-        String s = rawInput.trim();
-
-        // 1. Raw JSON
-        if (s.startsWith("{") && s.endsWith("}")) {
-            return parseJsonPayload(s);
+        String trimmed = rawInput.trim();
+        // Strip surrounding quotes if the player ran `/atm pair "k7m4p9"`
+        if (trimmed.length() >= 2 && ((trimmed.startsWith("\"") && trimmed.endsWith("\""))
+                || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
         }
 
-        // 2. atmpair:// or legacy agpair://
-        if (s.regionMatches(true, 0, "atmpair://", 0, 10)) {
-            return decodeBase64Payload(s.substring(10).trim());
-        }
-        if (s.regionMatches(true, 0, "agpair://", 0, 9)) {
-            return decodeBase64Payload(s.substring(9).trim());
+        // 0. Localhost convenience shortcut (`/atm pair local`) for pairing to Atmosphere on the same PC
+        if (trimmed.equalsIgnoreCase("local") || trimmed.equalsIgnoreCase("localhost")) {
+            return probeLocalWorld();
         }
 
-        // 3. /pair#<base64url>
-        int hashIdx = s.indexOf('#');
-        if (hashIdx > 0 && s.substring(0, hashIdx).contains("/pair")) {
-            return decodeBase64Payload(s.substring(hashIdx + 1).trim());
+        // 1. Offline payload (`atmpair://`, `agpair://`, `/pair#<b64>`, raw JSON, or `URL\nToken: ...`)
+        ResolvedWorld offline = tryParseOfflinePayload(trimmed);
+        if (offline != null) {
+            return offline;
         }
 
-        // 4. Bare 6-10 char short code -> https://spoo.me/<code>
-        String targetUrl;
-        if (s.matches("^[A-Za-z0-9_-]{4,12}$")) {
-            targetUrl = "https://spoo.me/" + s;
-        } else if (s.startsWith("spoo.me/")) {
-            targetUrl = "https://" + s;
-        } else if (s.startsWith("http://") || s.startsWith("https://")) {
-            targetUrl = s;
+        // 2. Direct ticket URL (`https://<host>/p/<ticket>`)
+        Matcher ticketMatcher = P_TICKET_URL.matcher(trimmed);
+        if (ticketMatcher.find()) {
+            return redeemTicketUrl(ticketMatcher.group());
+        }
+
+        // 3. Explicit short-link URLs (`spoo.me/...`, `dpaste.org/...`, `is.gd/...`, `da.gd/...`) or bare 6-char code
+        String expanded = null;
+
+        Matcher spooM = P_SPOO.matcher(trimmed);
+        Matcher dpasteM = P_DPASTE.matcher(trimmed);
+        Matcher isGdM = P_ISGD.matcher(trimmed);
+        Matcher daGdM = P_DAGD.matcher(trimmed);
+        Matcher hintM = P_HINT_CODE.matcher(trimmed);
+
+        if (spooM.find()) {
+            String slug = spooM.group(1);
+            String lower = slug.toLowerCase(Locale.ROOT);
+            expanded = expandSpooMe(slug);
+            if (expanded == null && !slug.equals(lower)) expanded = expandSpooMe(lower);
+            if (expanded == null) expanded = expandNtfy(lower);
+        } else if (dpasteM.find()) {
+            expanded = expandDpaste(dpasteM.group(1));
+        } else if (isGdM.find()) {
+            expanded = expandIsGd(isGdM.group(1));
+        } else if (daGdM.find()) {
+            expanded = expandDaGd(daGdM.group(1));
+        } else if (P_BARE_CODE.matcher(trimmed).matches() || hintM.find()) {
+            String code = P_BARE_CODE.matcher(trimmed).matches() ? trimmed : hintM.group(1);
+            expanded = expandShortCodeAcrossProviders(code);
+        } else if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            // Direct World base URL (`http://192.168.1.50:8766` or `http://127.0.0.1:8768`)
+            return probeDirectEndpoint(trimmed);
         } else {
-            return decodeBase64Payload(s);
+            // Last-chance raw base64url decode
+            try {
+                return decodeBase64Payload(trimmed);
+            } catch (Exception ignored) {
+                throw new IllegalArgumentException("Unrecognized pairing code format: " + trimmed);
+            }
         }
 
-        HttpRequest req = HttpRequest.newBuilder(URI.create(targetUrl))
-                .timeout(Duration.ofSeconds(15))
-                .header("Accept", "application/json, text/plain, */*")
-                .header("User-Agent", "Atmosphere-Minecraft/1.0")
+        if (expanded == null || expanded.isBlank()) {
+            throw new IllegalStateException(
+                    "Pairing code '" + trimmed + "' was not found or has expired. Tap Refresh Code in your Atmosphere World and try again."
+            );
+        }
+
+        return resolveExpandedTarget(expanded);
+    }
+
+    /**
+     * Resolves an expanded URL/payload returned by any short-code provider (`ntfy.sh`, `spoo.me`, `dpaste.org`, etc.).
+     */
+    public static ResolvedWorld resolveExpandedTarget(String target) throws Exception {
+        if (target == null || target.isBlank()) {
+            throw new IllegalStateException("Expanded pairing target was empty");
+        }
+        String t = target.trim();
+        ResolvedWorld offline = tryParseOfflinePayload(t);
+        if (offline != null) {
+            return maybeRecoverEndpointIfStale(offline);
+        }
+        if (t.contains("/p/")) {
+            return redeemTicketUrl(t);
+        }
+        if (t.startsWith("http://") || t.startsWith("https://")) {
+            return probeDirectEndpoint(t);
+        }
+        throw new IllegalStateException("Unrecognized expanded pairing payload: " + t);
+    }
+
+    /**
+     * Tries every Atmosphere short-code relay in priority order with exact + lowercase normalization:
+     *  1. `ntfy.sh` (`atmpair-<lower>`, `agpair-<lower>`, plus exact case if mixed) — universal relay used by
+     *     both Android and Windows Worlds (and mirrored even when `spoo.me` succeeds)
+     *  2. `spoo.me` (`/stats/<code>` JSON + non-redirecting `Location` header so `#<b64>` fragments survive)
+     *  3. `dpaste.org` (`/<code>/raw`)
+     *  4. `is.gd` & `da.gd`
+     *  5. Single 1.2s retry on `ntfy.sh` to absorb fresh publish propagation delay
+     */
+    private static String expandShortCodeAcrossProviders(String code) {
+        String clean = code.trim();
+        String lower = clean.toLowerCase(Locale.ROOT);
+
+        // 1. ntfy.sh (instant for LAN Wi-Fi, Windows hosts, and Quick Tunnels mirrored by Android)
+        String hit = expandNtfyOnce(lower, clean);
+        if (hit != null) return hit;
+
+        // 2. spoo.me (exact case first, then lowercase if player typed uppercase e.g. K7M4P9)
+        hit = expandSpooMe(clean);
+        if (hit != null) return hit;
+        if (!clean.equals(lower)) {
+            hit = expandSpooMe(lower);
+            if (hit != null) return hit;
+        }
+
+        // 3. dpaste.org (slugs can be mixed-case e.g. o88C1)
+        hit = expandDpaste(clean);
+        if (hit != null) return hit;
+        if (!clean.equals(lower)) {
+            hit = expandDpaste(lower);
+            if (hit != null) return hit;
+        }
+
+        // 4. is.gd & da.gd
+        hit = expandIsGd(clean);
+        if (hit != null) return hit;
+        hit = expandDaGd(clean);
+        if (hit != null) return hit;
+
+        // 5. Final ntfy.sh retry after brief propagation pause (matches PairingHelper.kt)
+        try {
+            Thread.sleep(1100L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return expandNtfyOnce(lower, clean);
+    }
+
+    private static String expandSpooMe(String slug) {
+        String enc = urlEncode(slug);
+        // Method A: POST https://spoo.me/stats/<slug> (returns {"url": "..."} without consuming or stripping fragments)
+        for (String method : new String[]{"POST", "GET"}) {
+            try {
+                HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create("https://spoo.me/stats/" + enc))
+                        .timeout(Duration.ofSeconds(7))
+                        .header("Accept", "application/json")
+                        .header("User-Agent", "atmosphere/1.0");
+                if ("POST".equals(method)) {
+                    rb.POST(HttpRequest.BodyPublishers.noBody());
+                } else {
+                    rb.GET();
+                }
+                HttpResponse<String> resp = HTTP_FOLLOW.send(rb.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                String body = resp.body() == null ? "" : resp.body().trim();
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300 && body.startsWith("{")) {
+                    JsonObject obj = JsonParser.parseString(body).getAsJsonObject();
+                    String u = getStr(obj, "url", "");
+                    if (isValidExpandedTarget(u)) return u;
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // Method B: Inspect HTTP 301/302 Location header WITHOUT following redirects!
+        // Following redirects would drop `#<base64>` fragments on `/pair#<b64>` URLs and hit `/pair` -> 404.
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create("https://spoo.me/" + enc))
+                    .timeout(Duration.ofSeconds(7))
+                    .header("User-Agent", "atmosphere/1.0")
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP_NO_REDIRECT.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            Optional<String> loc = resp.headers().firstValue("Location");
+            if (loc.isPresent() && isValidExpandedTarget(loc.get().trim())) {
+                return loc.get().trim();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static String expandNtfy(String slug) {
+        String lower = slug.toLowerCase(Locale.ROOT);
+        String hit = expandNtfyOnce(lower, slug);
+        if (hit != null) return hit;
+        try {
+            Thread.sleep(1100L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return expandNtfyOnce(lower, slug);
+    }
+
+    private static String expandNtfyOnce(String lowerSlug, String exactSlug) {
+        String encLower = urlEncode(lowerSlug);
+        String[] topics = lowerSlug.equals(exactSlug)
+                ? new String[]{"atmpair-" + encLower, "agpair-" + encLower}
+                : new String[]{"atmpair-" + encLower, "atmpair-" + urlEncode(exactSlug), "agpair-" + encLower};
+
+        for (String topic : topics) {
+            // 1. NDJSON cache query (`?poll=1&since=all`)
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create("https://ntfy.sh/" + topic + "/json?poll=1&since=all"))
+                        .timeout(Duration.ofSeconds(7))
+                        .header("Accept", "application/x-ndjson, application/json")
+                        .header("User-Agent", "atmosphere/1.0")
+                        .GET()
+                        .build();
+                HttpResponse<String> resp = HTTP_FOLLOW.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                String body = resp.body() == null ? "" : resp.body().trim();
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300 && !body.isEmpty()) {
+                    String latest = extractLatestNtfyMessage(body);
+                    if (latest != null) return latest;
+                }
+            } catch (Exception ignored) {}
+
+            // 2. Raw fallback (`/raw?poll=1&since=all`) matching Windows AppModels.cs
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create("https://ntfy.sh/" + topic + "/raw?poll=1&since=all"))
+                        .timeout(Duration.ofSeconds(6))
+                        .header("User-Agent", "atmosphere/1.0")
+                        .GET()
+                        .build();
+                HttpResponse<String> resp = HTTP_FOLLOW.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                String body = resp.body() == null ? "" : resp.body().trim();
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300 && !body.isEmpty()) {
+                    String[] lines = body.split("\\r?\\n");
+                    for (int i = lines.length - 1; i >= 0; i--) {
+                        String cand = lines[i].trim();
+                        if (isValidExpandedTarget(cand)) return cand;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    static String extractLatestNtfyMessage(String ndjsonBody) {
+        String latest = null;
+        for (String line : ndjsonBody.split("\\r?\\n")) {
+            String t = line.trim();
+            if (!t.startsWith("{")) continue;
+            try {
+                JsonObject obj = JsonParser.parseString(t).getAsJsonObject();
+                if ("message".equals(getStr(obj, "event", ""))) {
+                    String msg = getStr(obj, "message", "");
+                    if (isValidExpandedTarget(msg)) {
+                        latest = msg;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return latest;
+    }
+
+    private static String expandDpaste(String slug) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create("https://dpaste.org/" + urlEncode(slug) + "/raw"))
+                    .timeout(Duration.ofSeconds(7))
+                    .header("User-Agent", "atmosphere/1.0")
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP_FOLLOW.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null) {
+                String first = resp.body().lines().findFirst().orElse("").trim();
+                if (isValidExpandedTarget(first)) return first;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static String expandIsGd(String slug) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create("https://is.gd/forward.php?format=json&shorturl=" + urlEncode(slug)))
+                    .timeout(Duration.ofSeconds(6))
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "atmosphere/1.0")
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP_FOLLOW.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            String body = resp.body() == null ? "" : resp.body().trim();
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && body.startsWith("{")) {
+                String u = getStr(JsonParser.parseString(body).getAsJsonObject(), "url", "");
+                if (isValidExpandedTarget(u)) return u;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static String expandDaGd(String slug) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create("https://da.gd/coshorten/" + urlEncode(slug)))
+                    .timeout(Duration.ofSeconds(6))
+                    .header("User-Agent", "atmosphere/1.0")
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP_FOLLOW.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null) {
+                String first = resp.body().lines().findFirst().orElse("").trim();
+                if (isValidExpandedTarget(first)) return first;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static ResolvedWorld redeemTicketUrl(String ticketUrl) throws Exception {
+        String cleanUrl = ticketUrl.trim();
+        String withJson = cleanUrl.contains("format=json")
+                ? cleanUrl
+                : cleanUrl + (cleanUrl.contains("?") ? "&" : "?") + "format=json";
+
+        HttpRequest req = HttpRequest.newBuilder(URI.create(withJson))
+                .timeout(Duration.ofSeconds(12))
+                .header("Accept", "application/json")
+                .header("User-Agent", "atmosphere/1.0")
                 .GET()
                 .build();
-        HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            throw new IllegalStateException("Pairing lookup HTTP " + resp.statusCode());
-        }
+        HttpResponse<String> resp = HTTP_FOLLOW.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        int status = resp.statusCode();
         String body = resp.body() == null ? "" : resp.body().trim();
-        if (body.startsWith("{")) {
-            return parseJsonPayload(body);
+
+        if (status == 410) {
+            throw new IllegalStateException("Pairing ticket expired — tap Refresh Code on your Atmosphere World and pair again.");
         }
-        if (body.contains("atmpair://")) {
-            int idx = body.indexOf("atmpair://");
-            int end = idx;
-            while (end < body.length() && !Character.isWhitespace(body.charAt(end)) && body.charAt(end) != '"' && body.charAt(end) != '<') {
-                end++;
-            }
-            return resolve(body.substring(idx, end));
+        if (status == 530 || status == 502 || status == 504) {
+            throw new IllegalStateException("World Quick Tunnel rotated (HTTP " + status + ") — tap Refresh Code on your Atmosphere World and pair again.");
         }
-        throw new IllegalStateException("Unrecognized pairing response from " + targetUrl);
+        if (status < 200 || status >= 300) {
+            throw new IllegalStateException("World ticket endpoint returned HTTP " + status + " (" + cleanUrl + ")");
+        }
+
+        ResolvedWorld parsed = tryParseOfflinePayload(body);
+        if (parsed != null) {
+            return maybeRecoverEndpointIfStale(parsed);
+        }
+        throw new IllegalStateException("Unrecognized ticket response from World (" + cleanUrl + ")");
+    }
+
+    private static ResolvedWorld probeLocalWorld() throws Exception {
+        int[] ports = new int[]{8768, 8766};
+        for (int port : ports) {
+            String base = "http://127.0.0.1:" + port;
+            try {
+                return probeDirectEndpoint(base);
+            } catch (Exception ignored) {}
+        }
+        throw new IllegalStateException("No local Atmosphere World detected on 127.0.0.1:8768 or 127.0.0.1:8766.");
+    }
+
+    private static ResolvedWorld probeDirectEndpoint(String endpointUrl) throws Exception {
+        String clean = normalizeEndpointUrl(endpointUrl);
+        for (String path : new String[]{"/node-info", "/health", "/"}) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(clean + path))
+                        .timeout(Duration.ofSeconds(5))
+                        .header("Accept", "application/json")
+                        .GET()
+                        .build();
+                HttpResponse<String> resp = HTTP_FOLLOW.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                    String name = "Atmosphere World";
+                    String body = resp.body() == null ? "" : resp.body().trim();
+                    if (body.startsWith("{")) {
+                        JsonObject obj = JsonParser.parseString(body).getAsJsonObject();
+                        name = getStr(obj, "name", name);
+                    }
+                    return new ResolvedWorld(clean, "", name);
+                }
+            } catch (Exception ignored) {}
+        }
+        throw new IllegalStateException("Could not reach Atmosphere World at " + clean);
+    }
+
+    /**
+     * Parses any self-contained offline pairing string (`atmpair://`, `agpair://`, `/pair#<b64>`,
+     * raw JSON `{ "url": ... }`, or two-line `https://...\nToken: ...`) without network I/O.
+     */
+    public static ResolvedWorld tryParseOfflinePayload(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String trimmed = raw.trim();
+
+        // 1. Raw JSON object
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            try {
+                return parseJsonPayload(trimmed);
+            } catch (Exception ignored) {}
+        }
+
+        // 2. atmpair://<b64> or agpair://<b64> anywhere in text/HTML
+        Matcher atmM = P_ATM_URI.matcher(trimmed);
+        if (atmM.find()) {
+            try {
+                return decodeBase64Payload(atmM.group(1));
+            } catch (Exception ignored) {}
+        }
+
+        // 3. /pair#<b64> fragment anywhere in URL/text
+        Matcher fragM = P_PAIR_FRAG.matcher(trimmed);
+        if (fragM.find()) {
+            try {
+                return decodeBase64Payload(fragM.group(1));
+            } catch (Exception ignored) {}
+        }
+
+        // 4. Two-line "https://.../chat\nToken: ..."
+        Matcher urlM = P_HTTP_URL.matcher(trimmed);
+        Matcher tokM = P_TOKEN_LINE.matcher(trimmed);
+        if (urlM.find() && tokM.find()) {
+            return new ResolvedWorld(normalizeEndpointUrl(urlM.group()), tokM.group(1).trim(), "Atmosphere World");
+        }
+
+        return null;
     }
 
     public static ResolvedWorld decodeBase64Payload(String b64) {
@@ -101,14 +488,136 @@ public final class PairingResolver {
 
     private static ResolvedWorld parseJsonPayload(String jsonStr) {
         JsonObject obj = JsonParser.parseString(jsonStr).getAsJsonObject();
-        String url = getStr(obj, "url", getStr(obj, "u", getStr(obj, "endpoint", "")));
-        String tok = getStr(obj, "token", getStr(obj, "t", ""));
-        String name = getStr(obj, "name", getStr(obj, "n", "Atmosphere World"));
+        String url = getStr(obj, "url",
+                getStr(obj, "endpointUrl",
+                        getStr(obj, "endpoint",
+                                getStr(obj, "u", ""))));
+        String tok = getStr(obj, "token",
+                getStr(obj, "apiKey",
+                        getStr(obj, "t", "")));
+        String name = getStr(obj, "name",
+                getStr(obj, "label",
+                        getStr(obj, "n", "Atmosphere World")));
         if (url.isBlank()) {
             throw new IllegalArgumentException("Pairing payload missing 'url'");
         }
-        url = url.replaceAll("/chat/?$", "").replaceAll("/+$", "");
-        return new ResolvedWorld(url, tok, name);
+        return new ResolvedWorld(normalizeEndpointUrl(url), tok, name);
+    }
+
+    /**
+     * If a freshly decoded `*.trycloudflare.com` payload points to an older rotated tunnel (`HTTP 530`),
+     * automatically checks the World's HMAC-signed `atmsync-<sha256_24>` beacon on `ntfy.sh`.
+     */
+    private static ResolvedWorld maybeRecoverEndpointIfStale(ResolvedWorld rw) {
+        if (rw.token() == null || rw.token().isBlank() || !rw.endpointUrl().contains(".trycloudflare.com")) {
+            return rw;
+        }
+        try {
+            HttpRequest probe = HttpRequest.newBuilder(URI.create(rw.endpointUrl() + "/health"))
+                    .timeout(Duration.ofSeconds(4))
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP_FOLLOW.send(probe, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() != 530 && resp.statusCode() != 502 && resp.statusCode() != 404) {
+                return rw;
+            }
+        } catch (Exception ignored) {
+            // Tunnel unreachable — try beacon recovery below
+        }
+        String recovered = recoverRotatedTunnelEndpoint(rw.token());
+        if (recovered != null && !recovered.isBlank()) {
+            return new ResolvedWorld(recovered, rw.token(), rw.name());
+        }
+        return rw;
+    }
+
+    /**
+     * Queries the World's deterministic `atmsync-<sha256_24>` `ntfy.sh` beacon topic and verifies the
+     * HMAC-SHA256 signature (`HMAC(token, "$url|$ts")`) published by `PairingHelper.publishTunnelBeacon`.
+     */
+    public static String recoverRotatedTunnelEndpoint(String token) {
+        if (token == null || token.isBlank()) return null;
+        String cleanTok = token.trim();
+        try {
+            String topic = deriveTunnelBeaconTopic(cleanTok);
+            HttpRequest req = HttpRequest.newBuilder(URI.create("https://ntfy.sh/" + topic + "/json?poll=1&since=all"))
+                    .timeout(Duration.ofSeconds(7))
+                    .header("Accept", "application/x-ndjson")
+                    .header("User-Agent", "atmosphere/1.0")
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP_FOLLOW.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || resp.body() == null) return null;
+
+            String latestValidUrl = null;
+            long latestTs = -1L;
+            for (String line : resp.body().split("\\r?\\n")) {
+                String t = line.trim();
+                if (!t.startsWith("{")) continue;
+                try {
+                    JsonObject ev = JsonParser.parseString(t).getAsJsonObject();
+                    if (!"message".equals(getStr(ev, "event", ""))) continue;
+                    String msgStr = getStr(ev, "message", "");
+                    if (!msgStr.startsWith("{")) continue;
+                    JsonObject payload = JsonParser.parseString(msgStr).getAsJsonObject();
+                    String u = getStr(payload, "url", "");
+                    String sig = getStr(payload, "sig", "");
+                    JsonElement tsEl = payload.get("ts");
+                    if (u.isEmpty() || sig.isEmpty() || tsEl == null) continue;
+                    long ts = tsEl.getAsLong();
+                    String expectedSig = hmacSha256Hex(cleanTok, u + "|" + ts);
+                    if (MessageDigest.isEqual(
+                            expectedSig.getBytes(StandardCharsets.UTF_8),
+                            sig.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8)
+                    ) && ts >= latestTs) {
+                        latestTs = ts;
+                        latestValidUrl = normalizeEndpointUrl(u);
+                    }
+                } catch (Exception ignored) {}
+            }
+            return latestValidUrl;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static String deriveTunnelBeaconTopic(String token) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(("atmosphere-tunnel-beacon-v1:" + token.trim()).getBytes(StandardCharsets.UTF_8));
+        return "atmsync-" + bytesToHex(digest).substring(0, 24);
+    }
+
+    static String hmacSha256Hex(String secret, String message) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return bytesToHex(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        final String hex = "0123456789abcdef";
+        for (byte b : bytes) {
+            int v = b & 0xFF;
+            sb.append(hex.charAt(v >>> 4)).append(hex.charAt(v & 0x0F));
+        }
+        return sb.toString();
+    }
+
+    public static String normalizeEndpointUrl(String url) {
+        return url.trim().replaceAll("/chat/?$", "").replaceAll("/+$", "");
+    }
+
+    private static boolean isValidExpandedTarget(String s) {
+        if (s == null || s.isBlank()) return false;
+        String t = s.trim();
+        return t.startsWith("http://")
+                || t.startsWith("https://")
+                || t.regionMatches(true, 0, "atmpair://", 0, 10)
+                || t.regionMatches(true, 0, "agpair://", 0, 9);
+    }
+
+    private static String urlEncode(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
     }
 
     private static String getStr(JsonObject obj, String key, String def) {

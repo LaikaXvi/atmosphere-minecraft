@@ -7,6 +7,7 @@ import com.google.gson.JsonParser;
 import com.laikaxvi.atmosphere.mc.core.AgentMemoryStore;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereLog;
+import com.laikaxvi.atmosphere.mc.core.PairingResolver;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -308,7 +309,28 @@ public final class AtmosphereAgentEngine {
                 if (config.worldToken != null && !config.worldToken.isBlank()) {
                     rb.header("Authorization", "Bearer " + config.worldToken.trim());
                 }
-                HttpResponse<String> resp = HTTP.send(rb.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                HttpResponse<String> resp;
+                try {
+                    resp = HTTP.send(rb.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                } catch (Exception netEx) {
+                    String recovered = PairingResolver.recoverRotatedTunnelEndpoint(config.worldToken);
+                    if (recovered != null && !recovered.equals(config.worldEndpoint)) {
+                        AtmosphereLog.add("[world] Recovered rotated Quick Tunnel -> " + recovered);
+                        config.worldEndpoint = recovered;
+                        config.save();
+                        continue;
+                    }
+                    throw netEx;
+                }
+                if (resp.statusCode() == 530 || resp.statusCode() == 502 || resp.statusCode() == 504) {
+                    String recovered = PairingResolver.recoverRotatedTunnelEndpoint(config.worldToken);
+                    if (recovered != null && !recovered.equals(config.worldEndpoint)) {
+                        AtmosphereLog.add("[world] Quick Tunnel rotated (HTTP " + resp.statusCode() + "); updated endpoint -> " + recovered);
+                        config.worldEndpoint = recovered;
+                        config.save();
+                        continue;
+                    }
+                }
                 if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
                     // Fallback automatically to standalone if configured!
                     if (config.isStandaloneConfigured()) {
