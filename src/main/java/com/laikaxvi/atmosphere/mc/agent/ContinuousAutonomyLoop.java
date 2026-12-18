@@ -179,6 +179,10 @@ public final class ContinuousAutonomyLoop {
 
         long now = System.currentTimeMillis();
         AgentMemoryStore.MindState st = memoryStore.applyPassiveRecharge(now);
+        AtmospherePlayerEntity live = playerSupplier.get();
+        if (live != null && !live.isRemoved() && !config.isWorldModeActive()) {
+            live.getController().setCurrentEnergy(st.energy);
+        }
 
         // Urgent physical reflex: wake/react immediately if our embodied player just took damage!
         AtmospherePlayerEntity bot = playerSupplier.get();
@@ -338,7 +342,9 @@ public final class ContinuousAutonomyLoop {
         }
         sb.append("\nYou are living and playing autonomously inside the Minecraft world right now:\n");
         sb.append("- Structure multi-step plans with `logic_chain(goal, chain=[...])` so each autonomous moment advances concrete new exploration instead of repeating old thoughts.\n");
-        sb.append("- Call `mc_observe` to look around your body, then actively interact with the world and try new things: explore unfamiliar terrain/caves, gather wood/stone/ores (`mc_mine_block`), craft gear (`mc_craft`), place/build structures (`mc_place_block`), follow or help players, or experiment with the Minecraft Java 21 container (`jvm_inspect_container`, `jvm_eval_java`).\n");
+        sb.append("- Call `mc_observe` to look around your body, then actively interact with the world and try new things at your own pace & energy:\n");
+        sb.append("  * Fly around (`mc_fly(enabled=true)`) and build/clear chunks rapidly (`tempo='fast'|'burst'`) when energetic, or stay grounded (`fly=false, tempo='slow'`) and place blocks carefully by hand.\n");
+        sb.append("  * Whenever you want to build a shelter, tower, bridge, or creation, design & inspect it visually first with `mc_preview_build(...)` so you see its Front/Side/Top views, floorplans, doorway & headroom before building it with `mc_build_blueprint(...)`!\n");
         sb.append("- Speak autonomously in game chat anytime with `mc_chat(message)` (or `CHAT: <message>`) when you discover something, try an experiment, or feel like talking to players.\n");
         sb.append("- Update your own goals in `update_intentions`, save discoveries in `remember_memory`, pace your next cycle with `set_next_wakeup(seconds=0)` (active tool cycles also continue automatically), reply `SKIP` if you want to stay quiet right now, or rest with `go_to_sleep`.\n");
         sb.append("Conclude with your internal thought / status note (the full untruncated thought is logged).");

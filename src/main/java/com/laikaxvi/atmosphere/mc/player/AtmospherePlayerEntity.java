@@ -171,6 +171,10 @@ public final class AtmospherePlayerEntity extends ServerPlayer {
 
     @Override
     protected void checkFallDamage(double y, boolean onGround, BlockState state, BlockPos pos) {
+        if (controller.isFlyingEnabled()) {
+            this.fallDistance = 0.0F;
+            return;
+        }
         doCheckFallDamage(0.0, y, 0.0, onGround);
     }
 

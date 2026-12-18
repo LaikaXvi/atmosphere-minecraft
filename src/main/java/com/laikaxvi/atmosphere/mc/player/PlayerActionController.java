@@ -1,8 +1,10 @@
 package com.laikaxvi.atmosphere.mc.player;
 
+import com.laikaxvi.atmosphere.mc.core.BuildBlueprintVisualizer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
@@ -99,6 +101,22 @@ public final class PlayerActionController {
     private float ambientYawOffset = 0.0F;
     private float ambientPitchOffset = 0.0F;
 
+    // Self-chosen flight freedom & live energy-scaled tempo
+    private volatile boolean flyingEnabled = false;
+    private volatile double currentEnergy = 1.0; // 0.05..1.00 (synced from Android / local MindState)
+    private volatile String preferredTempo = "auto"; // slow | normal | fast | burst | auto
+    private volatile BuildBlueprintVisualizer.CompiledBlueprint activeHologram = null;
+    private volatile int hologramTicksRemaining = 0;
+
+    public record TempoProfile(
+            String mode,
+            int blocksPerBeat,
+            int ticksBetweenBeats,
+            double groundSpeed,
+            double flightSpeed,
+            double reachMeters
+    ) {}
+
     public PlayerActionController(AtmospherePlayerEntity self) {
         this.self = self;
         this.desiredYaw = self.getYRot();
@@ -114,6 +132,205 @@ public final class PlayerActionController {
         } else if (!thinking && System.currentTimeMillis() > this.attentionUntilMs) {
             this.attentionPlayerName = null;
         }
+    }
+
+    public boolean isFlyingEnabled() {
+        return flyingEnabled;
+    }
+
+    public void setCurrentEnergy(double energy) {
+        if (!Double.isNaN(energy) && energy > 0.0) {
+            this.currentEnergy = Math.max(0.05, Math.min(1.0, energy));
+        }
+    }
+
+    public double getCurrentEnergy() {
+        return currentEnergy;
+    }
+
+    public void setPreferredTempo(String tempo) {
+        if (tempo != null && !tempo.isBlank()) {
+            this.preferredTempo = tempo.trim().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    public String getPreferredTempo() {
+        return preferredTempo;
+    }
+
+    /**
+     * Enables or disables 3D flight freely so the agent can hover/fly around large builds or land
+     * on the ground and walk slowly on foot whenever he chooses.
+     */
+    public String setFlightMode(boolean enable, Double liftOffset) {
+        this.flyingEnabled = enable;
+        self.getAbilities().mayfly = enable || self.gameMode.getGameModeForPlayer().isCreative();
+        self.getAbilities().flying = enable;
+        self.setNoGravity(enable);
+        self.fallDistance = 0.0F;
+        self.onUpdateAbilities();
+        if (enable) {
+            double lift = (liftOffset != null && liftOffset > 0.0) ? Math.min(32.0, liftOffset) : (self.onGround() ? 1.6 : 0.0);
+            if (lift > 0.0) {
+                moveTo(self.getX(), self.getY() + lift, self.getZ(), true);
+            } else {
+                self.setDeltaMovement(0.0, 0.0, 0.0);
+            }
+            return String.format(Locale.US, "Flight ENABLED (energy=%d%%, tempo=%s) — hovering at (%.1f, %.1f, %.1f).",
+                    (int) Math.round(currentEnergy * 100), preferredTempo, self.getX(), self.getY(), self.getZ());
+        } else {
+            Vec3 dm = self.getDeltaMovement();
+            self.setDeltaMovement(dm.x * 0.3, Math.min(0.0, dm.y), dm.z * 0.3);
+            return String.format(Locale.US, "Flight DISABLED — landed / returning to ground physics at (%.1f, %.1f, %.1f).",
+                    self.getX(), self.getY(), self.getZ());
+        }
+    }
+
+    /**
+     * Computes dynamic chunk size, tick cadence, movement velocity, and reach based on both the
+     * agent's own chosen `tempo` AND his live `currentEnergy` (`0.05..1.00`).
+     */
+    public TempoProfile resolveTempoProfile(String requestedTempo, int totalItems, boolean isFlyingNow) {
+        String mode = (requestedTempo == null || requestedTempo.isBlank())
+                ? preferredTempo
+                : requestedTempo.trim().toLowerCase(Locale.ROOT);
+        double e = Math.max(0.08, Math.min(1.0, currentEnergy));
+
+        return switch (mode) {
+            case "slow", "hand", "careful", "gentle" -> new TempoProfile(
+                    "slow",
+                    1,
+                    Math.max(6, (int) Math.round(12.0 - 4.0 * e)),
+                    0.14 + 0.05 * e,
+                    0.28 + 0.14 * e,
+                    4.6
+            );
+            case "normal", "steady" -> new TempoProfile(
+                    "normal",
+                    Math.max(1, (int) Math.round(1.0 + 3.0 * e)),
+                    Math.max(2, (int) Math.round(5.0 - 2.0 * e)),
+                    0.19 + 0.09 * e,
+                    0.42 + 0.25 * e,
+                    isFlyingNow ? 6.8 : 5.0
+            );
+            case "fast", "rapid" -> new TempoProfile(
+                    "fast",
+                    Math.max(2, (int) Math.round(4.0 + 14.0 * e)),
+                    e >= 0.45 ? 1 : 2,
+                    0.24 + 0.14 * e,
+                    0.55 + 0.38 * e,
+                    isFlyingNow ? 8.5 : 6.2
+            );
+            case "burst", "blitz", "max" -> new TempoProfile(
+                    "burst",
+                    Math.max(3, (int) Math.round(6.0 + 30.0 * e)),
+                    e >= 0.35 ? 1 : 2,
+                    0.26 + 0.16 * e,
+                    0.60 + 0.45 * e,
+                    isFlyingNow ? 10.0 : 7.0
+            );
+            default -> {
+                // "auto": adapts organically to his live energy + whether he's doing a big multi-block build!
+                int chunk;
+                int delay;
+                if (e >= 0.72) {
+                    chunk = totalItems >= 25 ? (isFlyingNow ? 18 : 10) : (totalItems >= 6 ? 5 : 2);
+                    delay = totalItems >= 15 ? 1 : 2;
+                } else if (e >= 0.38) {
+                    chunk = totalItems >= 25 ? 6 : 2;
+                    delay = 3;
+                } else {
+                    chunk = 1;
+                    delay = 7;
+                }
+                yield new TempoProfile(
+                        "auto",
+                        chunk,
+                        delay,
+                        0.16 + 0.14 * e,
+                        0.36 + 0.48 * e,
+                        isFlyingNow ? 8.2 : 5.2
+                );
+            }
+        };
+    }
+
+    public void showBlueprintHologram(BuildBlueprintVisualizer.CompiledBlueprint bp) {
+        this.activeHologram = bp;
+        this.hologramTicksRemaining = 120; // 6 seconds of shimmering particle preview
+    }
+
+    private void tickBlueprintHologram() {
+        int rem = this.hologramTicksRemaining;
+        BuildBlueprintVisualizer.CompiledBlueprint bp = this.activeHologram;
+        if (rem <= 0 || bp == null) return;
+        this.hologramTicksRemaining = rem - 1;
+        if (rem % 20 != 0) return;
+
+        ServerLevel level = self.serverLevel();
+        int emitted = 0;
+        int stride = bp.totalBlocks() > 140 ? 2 : 1;
+        for (int y = 0; y < bp.sizeY && emitted < 180; y += stride) {
+            for (int z = 0; z < bp.sizeZ && emitted < 180; z += stride) {
+                for (int x = 0; x < bp.sizeX && emitted < 180; x += stride) {
+                    String b = bp.grid[y][z][x];
+                    if (BuildBlueprintVisualizer.isAir(b)) continue;
+                    boolean edge = x == 0 || x == bp.sizeX - 1 || z == 0 || z == bp.sizeZ - 1 || y == 0 || y == bp.sizeY - 1;
+                    if (!edge) continue;
+                    level.sendParticles(
+                            ParticleTypes.END_ROD,
+                            bp.originX + x + 0.5,
+                            bp.originY + y + 0.5,
+                            bp.originZ + z + 0.5,
+                            1, 0.02, 0.02, 0.02, 0.0
+                    );
+                    emitted++;
+                }
+            }
+        }
+    }
+
+    public BuildBlueprintVisualizer.WorldTerrainProbe createTerrainProbe() {
+        ServerLevel level = self.serverLevel();
+        Map<String, Integer> invCounts = new LinkedHashMap<>();
+        Inventory inv = self.getInventory();
+        for (int i = 0; i < inv.items.size(); i++) {
+            ItemStack st = inv.items.get(i);
+            if (!st.isEmpty()) {
+                invCounts.merge(BuiltInRegistries.ITEM.getKey(st.getItem()).getPath(), st.getCount(), Integer::sum);
+            }
+        }
+        boolean creative = self.getAbilities().instabuild || self.gameMode.getGameModeForPlayer().isCreative();
+        return new BuildBlueprintVisualizer.WorldTerrainProbe() {
+            @Override
+            public boolean isReplaceableAt(int x, int y, int z) {
+                BlockState st = level.getBlockState(new BlockPos(x, y, z));
+                return st.isAir() || st.canBeReplaced();
+            }
+
+            @Override
+            public boolean isSolidSupportAt(int x, int y, int z) {
+                BlockPos pos = new BlockPos(x, y, z);
+                BlockState st = level.getBlockState(pos);
+                return !st.isAir() && !st.getCollisionShape(level, pos).isEmpty();
+            }
+
+            @Override
+            public boolean hasEntityObstruction(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+                AABB box = new AABB(minX, minY, minZ, maxX + 1, maxY + 1, maxZ + 1);
+                return !level.getEntities(self, box, e -> e instanceof LivingEntity && !e.isSpectator()).isEmpty();
+            }
+
+            @Override
+            public Map<String, Integer> inventoryCounts() {
+                return invCounts;
+            }
+
+            @Override
+            public boolean isCreativeMode() {
+                return creative;
+            }
+        };
     }
 
     public String activeActivitySummary() {
@@ -156,6 +373,10 @@ public final class PlayerActionController {
      * for very long distances, continuing seamlessly in the background).
      */
     public CompletableFuture<String> enqueueMoveTo(double x, double y, double z, boolean wantSprint) {
+        return enqueueMoveTo(x, y, z, wantSprint, null, null);
+    }
+
+    public CompletableFuture<String> enqueueMoveTo(double x, double y, double z, boolean wantSprint, Boolean flyOpt, String tempoOpt) {
         CompletableFuture<String> fut = new CompletableFuture<>();
         taskQueue.addLast(new EmbodiedTask() {
             private int ticks = 0;
@@ -164,25 +385,37 @@ public final class PlayerActionController {
             @Override
             public boolean tick() {
                 if (ticks == 0) {
+                    if (flyOpt != null && flyOpt != flyingEnabled) {
+                        setFlightMode(flyOpt, null);
+                    }
+                    if (tempoOpt != null && !tempoOpt.isBlank()) {
+                        setPreferredTempo(tempoOpt);
+                    }
                     followPlayerName = null;
                     moveTarget = null;
                     stuckTicks = 0;
                 }
                 ticks++;
                 double dx = dest.x - self.getX();
+                double dy = dest.y - self.getY();
                 double dz = dest.z - self.getZ();
                 double horiz = Math.sqrt(dx * dx + dz * dz);
-                if (horiz <= 0.85 && Math.abs(dest.y - self.getY()) <= 2.4) {
+                boolean arrived = flyingEnabled
+                        ? (Math.sqrt(dx * dx + dy * dy + dz * dz) <= 0.95)
+                        : (horiz <= 0.85 && Math.abs(dy) <= 2.4);
+                if (arrived) {
                     self.setSprinting(false);
-                    fut.complete(String.format(Locale.US, "Arrived at (%.1f, %.1f, %.1f).", self.getX(), self.getY(), self.getZ()));
+                    if (flyingEnabled) self.setDeltaMovement(0.0, 0.0, 0.0);
+                    fut.complete(String.format(Locale.US, "%s to (%.1f, %.1f, %.1f).",
+                            flyingEnabled ? "Flew" : "Arrived", self.getX(), self.getY(), self.getZ()));
                     return true;
                 }
-                stepToward(dest, wantSprint && horiz > 2.2);
-                // Cap synchronous wait at 180 ticks (9s) for far treks, continuing background walk if still en route
+                stepToward(dest, wantSprint && horiz > 2.0);
                 if (ticks >= 180) {
                     moveTo(dest.x, dest.y, dest.z, wantSprint);
                     fut.complete(String.format(Locale.US,
-                            "Walked to (%.1f, %.1f, %.1f) — %.1fm remaining toward (%.1f, %.1f, %.1f), continuing on foot.",
+                            "%s to (%.1f, %.1f, %.1f) — %.1fm remaining toward (%.1f, %.1f, %.1f), continuing.",
+                            flyingEnabled ? "Flying" : "Walked",
                             self.getX(), self.getY(), self.getZ(), horiz, dest.x, dest.y, dest.z));
                     return true;
                 }
@@ -191,7 +424,7 @@ public final class PlayerActionController {
 
             @Override
             public String description() {
-                return String.format(Locale.US, "Walking to (%.0f, %.0f, %.0f)", x, y, z);
+                return String.format(Locale.US, "%s to (%.0f, %.0f, %.0f)", flyingEnabled ? "Flying" : "Walking", x, y, z);
             }
 
             @Override
@@ -224,7 +457,9 @@ public final class PlayerActionController {
      *  4. Smoothly interpolates head & body angles every tick
      */
     public void tick() {
-        // 1. Sequential physical action queue (one action at a time, humanized pace)
+        tickBlueprintHologram();
+
+        // 1. Sequential / chunked physical action queue (energy-scaled speed & flight freedom)
         if (currentTask == null) {
             currentTask = taskQueue.pollFirst();
         }
@@ -404,13 +639,37 @@ public final class PlayerActionController {
     }
 
     private void stepToward(Vec3 target, boolean wantSprint) {
-        aimGazeAt(target.x, target.y + 1.1, target.z, 20.0F);
+        aimGazeAt(target.x, target.y + (flyingEnabled ? 0.5 : 1.1), target.z, 22.0F);
         double dx = target.x - self.getX();
+        double dy = target.y - self.getY();
         double dz = target.z - self.getZ();
+
+        TempoProfile tp = resolveTempoProfile(preferredTempo, 1, flyingEnabled);
+
+        // 3D Aerial Flight Mode
+        if (flyingEnabled) {
+            self.setNoGravity(true);
+            self.getAbilities().mayfly = true;
+            self.getAbilities().flying = true;
+            self.fallDistance = 0.0F;
+            double dist3d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist3d < 1.0e-4) {
+                self.setDeltaMovement(0.0, 0.0, 0.0);
+                return;
+            }
+            double flySpd = wantSprint ? tp.flightSpeed() : Math.max(0.22, tp.flightSpeed() * 0.65);
+            double step = Math.min(flySpd, dist3d);
+            Vec3 motion = new Vec3((dx / dist3d) * step, (dy / dist3d) * step, (dz / dist3d) * step);
+            self.setDeltaMovement(motion);
+            self.move(MoverType.SELF, motion);
+            return;
+        }
+
+        self.setNoGravity(false);
         double horiz = Math.sqrt(dx * dx + dz * dz);
         if (horiz < 1.0e-4) return;
 
-        double speed = wantSprint ? 0.25 : 0.175;
+        double speed = wantSprint ? tp.groundSpeed() : Math.max(0.13, tp.groundSpeed() * 0.72);
         self.setSprinting(wantSprint);
 
         if (self.isInWater() || self.isInLava()) {
@@ -518,9 +777,10 @@ public final class PlayerActionController {
                 center.getX(), center.getY(), center.getZ(), cardinalFacing(self.getYRot()), self.getYRot(), self.getXRot()));
         sb.append(String.format(Locale.US, "Dimension: %s | Biome: %s | Time: %s (%d) | Weather: %s\n",
                 level.dimension().location(), biome, phaseOfDay, dayTime, weather));
-        sb.append(String.format(Locale.US, "Health: %.1f/%.1f | Hunger: %d/20 | XP: %d | Activity: %s\n",
+        sb.append(String.format(Locale.US, "Health: %.1f/%.1f | Hunger: %d/20 | Energy: %d%% | Flight: %s | Tempo: %s | Activity: %s\n",
                 self.getHealth(), self.getMaxHealth(), self.getFoodData().getFoodLevel(),
-                self.experienceLevel, activeActivitySummary()));
+                (int) Math.round(currentEnergy * 100), flyingEnabled ? "FLYING (3D aerial)" : "GROUNDED (on foot)",
+                preferredTempo, activeActivitySummary()));
 
         // 1. Body Posture, Headroom & Suffocation / Crawl Proprioception
         BlockPos belowPos = center.below();
@@ -1722,6 +1982,322 @@ public final class PlayerActionController {
         }
         if (dropped > 0) self.swing(InteractionHand.MAIN_HAND, true);
         return dropped > 0 ? "Dropped " + dropped + " item(s)." : "No matching item '" + itemQuery + "' in inventory.";
+    }
+
+    /**
+     * Energy-scaled & flight-capable multi-block chunk builder (`mc_place_blocks` & `mc_build_blueprint`):
+     *  - If `flyOpt == true`, takes off and hovers smoothly outside/above each active chunk centroid so he can
+     *    fly around and place 99+ blocks rapidly at high energy!
+     *  - If `flyOpt == false` and `tempo == "slow"`, stays grounded on foot and places each block one by one by hand!
+     *  - Automatically avoids entombing his own hitbox (nudging aloft when flying or stepping aside on foot).
+     */
+    public CompletableFuture<String> enqueueChunkedPlacements(
+            List<BuildBlueprintVisualizer.WorldBlockPlacement> placements,
+            Boolean flyOpt,
+            String tempoOpt
+    ) {
+        CompletableFuture<String> fut = new CompletableFuture<>();
+        if (placements == null || placements.isEmpty()) {
+            fut.complete("No blocks specified to place.");
+            return fut;
+        }
+        taskQueue.addLast(new EmbodiedTask() {
+            private int cursor = 0;
+            private int waitTicks = 0;
+            private int approachTicks = 0;
+            private int placedCount = 0;
+            private int skippedOccupied = 0;
+            private final Map<String, Integer> missingMaterials = new LinkedHashMap<>();
+            private boolean initialized = false;
+
+            @Override
+            public boolean tick() {
+                ServerLevel level = self.serverLevel();
+                if (!initialized) {
+                    initialized = true;
+                    if (flyOpt != null && flyOpt != flyingEnabled) {
+                        setFlightMode(flyOpt, flyOpt ? 2.5 : null);
+                    }
+                    if (tempoOpt != null && !tempoOpt.isBlank()) {
+                        setPreferredTempo(tempoOpt);
+                    }
+                }
+                if (waitTicks > 0) {
+                    waitTicks--;
+                    return false;
+                }
+
+                TempoProfile tp = resolveTempoProfile(tempoOpt, placements.size(), flyingEnabled);
+                // Advance past already-identical blocks quickly
+                while (cursor < placements.size()) {
+                    var wp = placements.get(cursor);
+                    BlockPos pos = new BlockPos(wp.x(), wp.y(), wp.z());
+                    if (blockShortId(level, pos).equals(wp.blockId())) {
+                        cursor++;
+                    } else {
+                        break;
+                    }
+                }
+                if (cursor >= placements.size()) {
+                    fut.complete(summarizeResult(tp));
+                    return true;
+                }
+
+                // Compute vantage point for the upcoming chunk
+                int chunkEnd = Math.min(placements.size(), cursor + tp.blocksPerBeat());
+                double cx = 0, cy = 0, cz = 0;
+                int n = chunkEnd - cursor;
+                for (int i = cursor; i < chunkEnd; i++) {
+                    var p = placements.get(i);
+                    cx += p.x() + 0.5;
+                    cy += p.y() + 0.5;
+                    cz += p.z() + 0.5;
+                }
+                cx /= n; cy /= n; cz /= n;
+
+                Vec3 chunkCenter = new Vec3(cx, cy, cz);
+                double dist = Math.sqrt(self.getEyePosition().distanceToSqr(chunkCenter));
+                if (dist > tp.reachMeters() && approachTicks < 120) {
+                    approachTicks++;
+                    Vec3 vantage = flyingEnabled
+                            ? new Vec3(cx - 2.2, cy + 2.4, cz - 2.2)
+                            : new Vec3(cx, placements.get(cursor).y(), cz);
+                    stepToward(vantage, true);
+                    return false;
+                }
+                approachTicks = 0;
+                self.setSprinting(false);
+                aimGazeAt(cx, cy, cz, 26.0F);
+
+                boolean creative = self.getAbilities().instabuild || self.gameMode.getGameModeForPlayer().isCreative();
+                int placedThisBeat = 0;
+                BlockPos lastPlacedPos = null;
+                BlockState lastPlacedState = null;
+
+                for (int i = cursor; i < chunkEnd; i++) {
+                    var wp = placements.get(i);
+                    BlockPos pos = new BlockPos(wp.x(), wp.y(), wp.z());
+                    if (!level.getBlockState(pos).canBeReplaced()) {
+                        skippedOccupied++;
+                        continue;
+                    }
+
+                    Block resolvedBlock = resolveBlockById(wp.blockId());
+                    if (resolvedBlock == null || resolvedBlock == Blocks.AIR) continue;
+
+                    // Keep body outside solid blocks being placed!
+                    boolean solid = !resolvedBlock.defaultBlockState().getCollisionShape(level, pos).isEmpty();
+                    if (solid && self.getBoundingBox().deflate(0.02).intersects(new AABB(pos))) {
+                        if (flyingEnabled) {
+                            self.teleportTo(self.getX(), Math.max(self.getY(), pos.getY() + 1.5), self.getZ());
+                        } else {
+                            BlockPos safe = findAdjacentTwoBlockStandableSpot(self.blockPosition());
+                            if (safe != null && !safe.equals(pos) && !safe.above().equals(pos)) {
+                                self.teleportTo(safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5);
+                            } else {
+                                // Skip rather than pinning himself into crawl pose!
+                                skippedOccupied++;
+                                continue;
+                            }
+                        }
+                    }
+
+                    if (!creative) {
+                        if (!equipItemInMainHand(wp.blockId(), true)) {
+                            missingMaterials.merge(wp.blockId(), 1, Integer::sum);
+                            continue;
+                        }
+                        self.getMainHandItem().shrink(1);
+                    } else {
+                        equipItemInMainHand(wp.blockId(), true);
+                    }
+
+                    BlockState placedState = resolvedBlock.defaultBlockState();
+                    level.setBlock(pos, placedState, 3);
+                    placedCount++;
+                    placedThisBeat++;
+                    lastPlacedPos = pos;
+                    lastPlacedState = placedState;
+                }
+
+                if (placedThisBeat > 0 && lastPlacedPos != null && lastPlacedState != null) {
+                    self.swing(InteractionHand.MAIN_HAND, true);
+                    SoundType st = lastPlacedState.getSoundType();
+                    level.playSound(null, lastPlacedPos, st.getPlaceSound(), SoundSource.BLOCKS,
+                            (st.getVolume() + 1.0F) / 2.0F, st.getPitch() * 0.85F);
+                }
+
+                cursor = chunkEnd;
+                if (cursor >= placements.size()) {
+                    fut.complete(summarizeResult(tp));
+                    return true;
+                }
+                waitTicks = Math.max(0, tp.ticksBetweenBeats() - 1);
+                return false;
+            }
+
+            private String summarizeResult(TempoProfile tp) {
+                StringBuilder sb = new StringBuilder();
+                sb.append(String.format(Locale.US,
+                        "Placed %d/%d block(s) [mode=%s, tempo=%s, chunk=%d/beat, energy=%d%%].",
+                        placedCount, placements.size(), flyingEnabled ? "flying" : "grounded",
+                        tp.mode(), tp.blocksPerBeat(), (int) Math.round(currentEnergy * 100)));
+                if (skippedOccupied > 0) {
+                    sb.append(" Skipped ").append(skippedOccupied).append(" occupied/self-space position(s).");
+                }
+                if (!missingMaterials.isEmpty()) {
+                    List<String> miss = new ArrayList<>();
+                    for (var e : missingMaterials.entrySet()) miss.add(e.getKey() + " x" + e.getValue());
+                    sb.append(" Missing in Survival inventory: ").append(String.join(", ", miss)).append(".");
+                }
+                return sb.toString();
+            }
+
+            @Override
+            public String description() {
+                return String.format(Locale.US, "Building (%d/%d blocks, %s)",
+                        Math.min(cursor + 1, placements.size()), placements.size(), flyingEnabled ? "flying" : preferredTempo);
+            }
+
+            @Override
+            public void cancel(String reason) {
+                fut.complete(reason + " (placed " + placedCount + "/" + placements.size() + ").");
+            }
+        });
+        return fut;
+    }
+
+    /**
+     * Energy-scaled & flight-capable 3D volume / multi-block area clearing (`mc_mine_area`).
+     */
+    public CompletableFuture<String> enqueueMineArea(
+            int x1, int y1, int z1,
+            int x2, int y2, int z2,
+            String blockFilter,
+            Boolean flyOpt,
+            String tempoOpt
+    ) {
+        CompletableFuture<String> fut = new CompletableFuture<>();
+        int minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
+        int minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
+        int minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
+        String filter = blockFilter == null ? "" : blockFilter.trim().toLowerCase(Locale.ROOT).replace("minecraft:", "");
+
+        self.server.execute(() -> {
+            ServerLevel level = self.serverLevel();
+            List<BlockPos> targets = new ArrayList<>();
+            // Top-down clearing (`maxY -> minY`) so gravity blocks & roofs clear cleanly without burying him
+            for (int y = maxY; y >= minY && targets.size() < 512; y--) {
+                for (int z = minZ; z <= maxZ && targets.size() < 512; z++) {
+                    for (int x = minX; x <= maxX && targets.size() < 512; x++) {
+                        BlockPos bp = new BlockPos(x, y, z);
+                        BlockState bs = level.getBlockState(bp);
+                        if (bs.isAir() || bs.getDestroySpeed(level, bp) < 0.0F) continue;
+                        String id = BuiltInRegistries.BLOCK.getKey(bs.getBlock()).getPath().toLowerCase(Locale.ROOT);
+                        if (filter.isEmpty() || id.equals(filter) || id.contains(filter)) {
+                            targets.add(bp);
+                        }
+                    }
+                }
+            }
+            if (targets.isEmpty()) {
+                fut.complete("No matching breakable blocks in [" + minX + "," + minY + "," + minZ + "]..[" + maxX + "," + maxY + "," + maxZ + "].");
+                return;
+            }
+            TempoProfile tp = resolveTempoProfile(tempoOpt, targets.size(), flyOpt != null ? flyOpt : flyingEnabled);
+            if (tp.blocksPerBeat() <= 1) {
+                if (flyOpt != null && flyOpt != flyingEnabled) setFlightMode(flyOpt, null);
+                enqueueMinePosList(targets, filter.isEmpty() ? "area" : filter).whenComplete((res, err) ->
+                        fut.complete(err != null ? "Area mine interrupted: " + err.getMessage() : res));
+                return;
+            }
+
+            taskQueue.addLast(new EmbodiedTask() {
+                private int cursor = 0;
+                private int waitTicks = 0;
+                private int walkTicks = 0;
+                private int brokenCount = 0;
+                private boolean init = false;
+
+                @Override
+                public boolean tick() {
+                    if (!init) {
+                        init = true;
+                        if (flyOpt != null && flyOpt != flyingEnabled) setFlightMode(flyOpt, 2.0);
+                        if (tempoOpt != null && !tempoOpt.isBlank()) setPreferredTempo(tempoOpt);
+                    }
+                    if (waitTicks > 0) {
+                        waitTicks--;
+                        return false;
+                    }
+                    TempoProfile curTp = resolveTempoProfile(tempoOpt, targets.size(), flyingEnabled);
+                    while (cursor < targets.size() && level.getBlockState(targets.get(cursor)).isAir()) {
+                        cursor++;
+                    }
+                    if (cursor >= targets.size()) {
+                        fut.complete(String.format(Locale.US, "Cleared %d block(s) [tempo=%s, chunk=%d/beat, energy=%d%%].",
+                                brokenCount, curTp.mode(), curTp.blocksPerBeat(), (int) Math.round(currentEnergy * 100)));
+                        return true;
+                    }
+                    int end = Math.min(targets.size(), cursor + curTp.blocksPerBeat());
+                    BlockPos lead = targets.get(cursor);
+                    Vec3 leadVec = Vec3.atCenterOf(lead);
+                    double dist = Math.sqrt(self.getEyePosition().distanceToSqr(leadVec));
+                    if (dist > curTp.reachMeters() && walkTicks < 120) {
+                        walkTicks++;
+                        stepToward(flyingEnabled ? leadVec.add(-2.0, 2.0, -2.0) : new Vec3(leadVec.x, lead.getY(), leadVec.z), true);
+                        return false;
+                    }
+                    walkTicks = 0;
+                    self.setSprinting(false);
+                    aimGazeAt(leadVec.x, leadVec.y, leadVec.z, 25.0F);
+                    selectBestToolFor(level.getBlockState(lead));
+
+                    for (int i = cursor; i < end; i++) {
+                        BlockPos bp = targets.get(i);
+                        if (!level.getBlockState(bp).isAir() && level.getBlockState(bp).getDestroySpeed(level, bp) >= 0.0F) {
+                            if (self.gameMode.destroyBlock(bp)) {
+                                brokenCount++;
+                                collectNearbyDrops(bp, 4.5);
+                            }
+                        }
+                    }
+                    self.swing(InteractionHand.MAIN_HAND, true);
+                    cursor = end;
+                    if (cursor >= targets.size()) {
+                        fut.complete(String.format(Locale.US, "Cleared %d block(s) [tempo=%s, chunk=%d/beat, energy=%d%%].",
+                                brokenCount, curTp.mode(), curTp.blocksPerBeat(), (int) Math.round(currentEnergy * 100)));
+                        return true;
+                    }
+                    waitTicks = Math.max(0, curTp.ticksBetweenBeats() - 1);
+                    return false;
+                }
+
+                @Override
+                public String description() {
+                    return "Clearing area (" + Math.min(cursor + 1, targets.size()) + "/" + targets.size() + ")";
+                }
+
+                @Override
+                public void cancel(String reason) {
+                    fut.complete(reason + " (cleared " + brokenCount + ").");
+                }
+            });
+        });
+        return fut;
+    }
+
+    private static Block resolveBlockById(String blockId) {
+        String norm = BuildBlueprintVisualizer.normalizeBlockId(blockId);
+        ResourceLocation rl = ResourceLocation.tryParse("minecraft:" + norm);
+        if (rl != null && BuiltInRegistries.BLOCK.containsKey(rl)) {
+            return BuiltInRegistries.BLOCK.get(rl);
+        }
+        for (Block b : BuiltInRegistries.BLOCK) {
+            String path = BuiltInRegistries.BLOCK.getKey(b).getPath();
+            if (path.equals(norm) || path.contains(norm)) return b;
+        }
+        return null;
     }
 
     private static String describeStack(ItemStack stack) {

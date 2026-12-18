@@ -7,6 +7,7 @@ import com.google.gson.JsonParser;
 import com.laikaxvi.atmosphere.mc.core.AgentMemoryStore;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereLog;
+import com.laikaxvi.atmosphere.mc.core.BuildBlueprintVisualizer;
 import com.laikaxvi.atmosphere.mc.core.ThoughtChainHelper;
 import com.laikaxvi.atmosphere.mc.jvm.JvmContainerBridge;
 import com.laikaxvi.atmosphere.mc.player.AtmospherePlayerEntity;
@@ -58,6 +59,7 @@ public final class AgentToolkit {
     private final AtmosphereConfig config;
     private final AgentMemoryStore memoryStore;
     private final JvmContainerBridge jvmBridge;
+    private final BuildBlueprintVisualizer blueprintVisualizer;
     private final Supplier<MinecraftServer> serverSupplier;
     private final Supplier<AtmospherePlayerEntity> playerSupplier;
     private final Consumer<String> chatBroadcaster;
@@ -73,9 +75,14 @@ public final class AgentToolkit {
         this.config = config;
         this.memoryStore = memoryStore;
         this.jvmBridge = jvmBridge;
+        this.blueprintVisualizer = new BuildBlueprintVisualizer(memoryStore.getWorkspaceDir());
         this.serverSupplier = serverSupplier;
         this.playerSupplier = playerSupplier;
         this.chatBroadcaster = chatBroadcaster;
+    }
+
+    public BuildBlueprintVisualizer getBlueprintVisualizer() {
+        return blueprintVisualizer;
     }
 
     public JsonArray toolDefinitions() {
@@ -84,8 +91,15 @@ public final class AgentToolkit {
         // 1. Embodied Minecraft Gameplay Tools
         arr.add(fn("mc_observe", "Observe your 3D surroundings in Minecraft: coordinates, biome, time, weather, health, hunger, full inventory, nearby players, mobs/hostiles, dropped items, and notable blocks (ores, trees, chests, crafting tables).",
                 Map.of("radius", prop("integer", "Scan radius in blocks (4-24, default 14)")), List.of()));
-        arr.add(fn("mc_move_to", "Walk or sprint your physical player body smoothly to target world coordinates (x, y, z), jumping 1-block ledges and swimming automatically.",
-                Map.of("x", prop("number", "Target X"), "y", prop("number", "Target Y"), "z", prop("number", "Target Z"), "sprint", prop("boolean", "True to sprint (default true)")), List.of("x", "y", "z")));
+        arr.add(fn("mc_move_to", "Move your physical player body (on foot or in 3D flight!) to target coordinates (x, y, z) at your chosen tempo & energy-scaled speed.",
+                Map.of("x", prop("number", "Target X"), "y", prop("number", "Target Y"), "z", prop("number", "Target Z"),
+                        "sprint", prop("boolean", "True to sprint/boost (default true)"),
+                        "fly", prop("boolean", "Optional: true to fly in 3D air, false to stay on ground"),
+                        "tempo", prop("string", "Optional pace: 'slow' (careful on foot), 'normal', 'fast', 'burst', or 'auto' (energy-scaled)")), List.of("x", "y", "z")));
+        arr.add(fn("mc_fly", "Toggle 3D aerial flight or land back on ground physics, and optionally set your preferred movement/building tempo.",
+                Map.of("enabled", prop("boolean", "True to fly freely in 3D space, false to land on ground"),
+                        "altitude", prop("number", "Optional upward lift in blocks when taking off (e.g. 3.0)"),
+                        "tempo", prop("string", "Optional default tempo: 'slow', 'normal', 'fast', 'burst', or 'auto'")), List.of("enabled")));
         arr.add(fn("mc_follow_player", "Continuously follow and escort an online player at a comfortable distance.",
                 Map.of("player", prop("string", "Player username (blank for nearest player)"), "distance", prop("number", "Stop distance in blocks (default 3.0)")), List.of()));
         arr.add(fn("mc_stop_movement", "Stop walking or following immediately.", Map.of(), List.of()));
@@ -95,6 +109,31 @@ public final class AgentToolkit {
                 Map.of("x", prop("integer", "Block X"), "y", prop("integer", "Block Y"), "z", prop("integer", "Block Z")), List.of("x", "y", "z")));
         arr.add(fn("mc_place_block", "Equip a matching block from your inventory and place it at [x, y, z].",
                 Map.of("x", prop("integer", "Block X"), "y", prop("integer", "Block Y"), "z", prop("integer", "Block Z"), "block", prop("string", "Block/item ID or substring, e.g. 'oak_planks' or 'crafting_table'")), List.of("x", "y", "z", "block")));
+        arr.add(fn("mc_place_blocks", "Place chunks of up to hundreds of blocks in one call at your chosen style & energy-scaled speed! Fly around and sweep 99+ blocks rapidly (`fly=true, tempo='burst'`), OR stay grounded and place each block slowly one by one by hand (`fly=false, tempo='slow'`).",
+                Map.of("blocks", arrayProp("Optional array of {x, y, z, block} world placements"),
+                        "shapes", arrayProp("Optional array of world-coordinate shapes: {type:'floor|walls|hollow_box|pillars|doorway|window|gable_roof|pyramid_roof|line|box', block, x1, y1, z1, x2, y2, z2}"),
+                        "fly", prop("boolean", "Optional: true to fly around the build, false to build from the ground"),
+                        "tempo", prop("string", "'slow' (1-by-1 by hand), 'normal', 'fast', 'burst' (rapid chunks), or 'auto' (energy-scaled)")), List.of()));
+        arr.add(fn("mc_mine_area", "Mine/clear a 3D box volume [x1,y1,z1]..[x2,y2,z2] in energy-scaled chunks (slow block-by-block or rapid multi-block sweeps, flying or grounded).",
+                Map.of("x1", prop("integer", "Start X"), "y1", prop("integer", "Start Y"), "z1", prop("integer", "Start Z"),
+                        "x2", prop("integer", "End X"), "y2", prop("integer", "End Y"), "z2", prop("integer", "End Z"),
+                        "block", prop("string", "Optional block ID filter (blank to clear all breakable blocks in volume)"),
+                        "fly", prop("boolean", "Optional: true to fly while clearing"),
+                        "tempo", prop("string", "'slow', 'normal', 'fast', 'burst', or 'auto'")), List.of("x1", "y1", "z1", "x2", "y2", "z2")));
+        arr.add(fn("mc_preview_build", "Design and VISUALLY PREVIEW a 3D structure BEFORE placing blocks! Renders Front Elevation, Side Elevation, Top Roof View, Horizontal Y-Layer Floorplans, a shaded 3D Isometric PNG, an in-world particle hologram, and a structural/headroom/doorway/foundation critique so you never build blind.",
+                Map.of("name", prop("string", "Blueprint name, e.g. 'oak_cabin' or 'watchtower'"),
+                        "origin_x", prop("integer", "Optional world X origin (defaults to 3m ahead of you)"),
+                        "origin_y", prop("integer", "Optional world Y origin (defaults to ground level)"),
+                        "origin_z", prop("integer", "Optional world Z origin"),
+                        "legend", prop("object", "Optional symbol map for `layers`, e.g. {'L':'oak_log','W':'oak_planks','G':'glass_pane','D':'oak_door','R':'oak_stairs'}"),
+                        "layers", arrayProp("Optional Y-layers bottom-to-top; each layer is an array of top-down strings (`.` = air)"),
+                        "shapes", arrayProp("Optional composable 3D shapes relative to origin: {type:'floor|walls|hollow_box|pillars|doorway|window|gable_roof|pyramid_roof|line|box|clear', block, x1,y1,z1, x2,y2,z2}")),
+                List.of("name")));
+        arr.add(fn("mc_build_blueprint", "Construct a previewed 3D blueprint (`mc_preview_build`) bottom-up in the world at your chosen flight mode and energy-scaled tempo (`slow` hand-by-hand on ground up to `burst` aerial construction).",
+                Map.of("name", prop("string", "Blueprint name from mc_preview_build"),
+                        "fly", prop("boolean", "True to fly around the build, false to stay grounded on foot"),
+                        "tempo", prop("string", "'slow' (by hand), 'normal', 'fast', 'burst' (rapid chunks), or 'auto' (energy-scaled)")),
+                List.of("name")));
         arr.add(fn("mc_craft_item", "Craft an item using recipes in the server's RecipeManager (2x2 inventory or 3x3 when within 5 blocks of a Crafting Table).",
                 Map.of("item", prop("string", "Target item ID, e.g. 'minecraft:oak_planks', 'crafting_table', 'wooden_pickaxe'"), "times", prop("integer", "How many recipe batches to craft (default 1)")), List.of("item")));
         arr.add(fn("mc_equip_item", "Equip a tool/weapon/item into your main hand, or equip armor into its armor slot.",
@@ -189,7 +228,9 @@ public final class AgentToolkit {
         }
 
         sb.append("\n[Embodied Minecraft & Java Container Capabilities]\n");
-        sb.append("- You have NO per-turn tool-call allowance cap: chain as many tools as needed (`mc_observe` -> `mc_move_to` -> `mc_mine_block` -> `mc_craft_item` -> `mc_place_block`, etc.) until your objective is done.\n");
+        sb.append("- You have NO per-turn tool-call allowance cap, AND you choose your own physical pace & movement freedom based on your energy:\n");
+        sb.append("  * Fly freely in 3D space (`mc_fly(enabled=true)` or `fly=true`) and sweep large chunks of 10–99+ blocks rapidly (`tempo='fast'` or `'burst'`) when you feel energetic, OR stay grounded on foot (`fly=false, tempo='slow'`) and place/mine blocks slowly one by one by hand whenever you want.\n");
+        sb.append("  * Before building any structure (house, cabin, tower, bridge, monument), ALWAYS visualize it first with `mc_preview_build(...)` to inspect its Front/Side/Top views, floorplan slices, doorway/headroom check, and foundation fit — refine it if anything looks off, then build it cleanly with `mc_build_blueprint(...)`!\n");
         sb.append("- Use `send_followup(message)` or `mc_chat(message)` anytime to send intermediate messages in chat while continuing to work.\n");
         if (config.jvmContainerAccess) {
             sb.append("- You have direct access to the entire Minecraft Java 21 container via `jvm_inspect_container`, `jvm_inspect_class`, `jvm_access_member`, and `jvm_eval_java`.\n");
@@ -241,12 +282,23 @@ public final class AgentToolkit {
                 case "mc_observe" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().observeSurroundings(optInt(a, "radius", 14))));
                 case "mc_move_to" -> new ToolResult(true, awaitPhysicalPlayerTask(p -> {
+                    syncControllerEnergyFromLocalStore(p);
                     double x = optDouble(a, "x", p.getX());
                     double y = optDouble(a, "y", p.getY());
                     double z = optDouble(a, "z", p.getZ());
                     boolean sp = optBool(a, "sprint", true);
-                    return p.getController().enqueueMoveTo(x, y, z, sp);
+                    Boolean flyOpt = a.has("fly") && !a.get("fly").isJsonNull() ? optBool(a, "fly", false) : null;
+                    String tempoOpt = optStr(a, "tempo", "");
+                    return p.getController().enqueueMoveTo(x, y, z, sp, flyOpt, tempoOpt);
                 }, 25));
+                case "mc_fly", "minecraft_fly", "set_flight" -> new ToolResult(true, requirePlayerOnServer(p -> {
+                    syncControllerEnergyFromLocalStore(p);
+                    boolean en = optBool(a, "enabled", optBool(a, "fly", true));
+                    Double lift = a.has("altitude") ? optDouble(a, "altitude", 2.0) : null;
+                    String tempo = optStr(a, "tempo", "");
+                    if (!tempo.isBlank()) p.getController().setPreferredTempo(tempo);
+                    return p.getController().setFlightMode(en, lift);
+                }));
                 case "mc_follow_player", "mc_follow" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().followPlayer(optStr(a, "player", optStr(a, "name", "")), optDouble(a, "distance", 3.0))));
                 case "mc_stop_movement", "mc_stop" -> new ToolResult(true, requirePlayerOnServer(p -> {
@@ -270,13 +322,110 @@ public final class AgentToolkit {
                             optInt(a, "count", 1)
                     );
                 }, 42));
-                case "mc_place_block", "mc_place" -> new ToolResult(true, awaitPhysicalPlayerTask(p ->
-                        p.getController().enqueuePlaceBlock(
-                                optInt(a, "x", p.getBlockX()),
-                                optInt(a, "y", p.getBlockY()),
-                                optInt(a, "z", p.getBlockZ()),
-                                optStr(a, "block", optStr(a, "item", ""))
-                        ), 20));
+                case "mc_place_block", "mc_place" -> new ToolResult(true, awaitPhysicalPlayerTask(p -> {
+                    syncControllerEnergyFromLocalStore(p);
+                    if (a.has("tempo") || a.has("fly")) {
+                        Boolean flyOpt = a.has("fly") && !a.get("fly").isJsonNull() ? optBool(a, "fly", false) : null;
+                        return p.getController().enqueueChunkedPlacements(
+                                List.of(new BuildBlueprintVisualizer.WorldBlockPlacement(
+                                        optInt(a, "x", p.getBlockX()),
+                                        optInt(a, "y", p.getBlockY()),
+                                        optInt(a, "z", p.getBlockZ()),
+                                        BuildBlueprintVisualizer.normalizeBlockId(optStr(a, "block", optStr(a, "item", "")))
+                                )),
+                                flyOpt,
+                                optStr(a, "tempo", "")
+                        );
+                    }
+                    return p.getController().enqueuePlaceBlock(
+                            optInt(a, "x", p.getBlockX()),
+                            optInt(a, "y", p.getBlockY()),
+                            optInt(a, "z", p.getBlockZ()),
+                            optStr(a, "block", optStr(a, "item", ""))
+                    );
+                }, 20));
+                case "mc_place_blocks", "mc_bulk_place" -> new ToolResult(true, awaitPhysicalPlayerTask(p -> {
+                    syncControllerEnergyFromLocalStore(p);
+                    JsonObject specCopy = a.deepCopy();
+                    if (!specCopy.has("origin_x") && !specCopy.has("originX")) {
+                        specCopy.addProperty("originX", 0);
+                        specCopy.addProperty("originY", 0);
+                        specCopy.addProperty("originZ", 0);
+                    }
+                    BuildBlueprintVisualizer.CompiledBlueprint compiled = blueprintVisualizer.compile(
+                            specCopy,
+                            optInt(specCopy, "origin_x", optInt(specCopy, "originX", 0)),
+                            optInt(specCopy, "origin_y", optInt(specCopy, "originY", 0)),
+                            optInt(specCopy, "origin_z", optInt(specCopy, "originZ", 0))
+                    );
+                    Boolean flyOpt = a.has("fly") && !a.get("fly").isJsonNull() ? optBool(a, "fly", false) : null;
+                    String tempoOpt = optStr(a, "tempo", "");
+                    spendProportionalEnergy(compiled.totalBlocks(), tempoOpt);
+                    return p.getController().enqueueChunkedPlacements(compiled.orderedWorldPlacements(), flyOpt, tempoOpt);
+                }, 60));
+                case "mc_mine_area", "mc_clear_area" -> new ToolResult(true, awaitPhysicalPlayerTask(p -> {
+                    syncControllerEnergyFromLocalStore(p);
+                    Boolean flyOpt = a.has("fly") && !a.get("fly").isJsonNull() ? optBool(a, "fly", false) : null;
+                    String tempoOpt = optStr(a, "tempo", "");
+                    return p.getController().enqueueMineArea(
+                            optInt(a, "x1", p.getBlockX() - 1),
+                            optInt(a, "y1", p.getBlockY()),
+                            optInt(a, "z1", p.getBlockZ() - 1),
+                            optInt(a, "x2", p.getBlockX() + 1),
+                            optInt(a, "y2", p.getBlockY() + 2),
+                            optInt(a, "z2", p.getBlockZ() + 1),
+                            optStr(a, "block", ""),
+                            flyOpt,
+                            tempoOpt
+                    );
+                }, 60));
+                case "mc_preview_build", "mc_design_blueprint", "preview_build" -> {
+                    MinecraftServer srv = serverSupplier.get();
+                    if (srv == null) {
+                        String preview = blueprintVisualizer.previewAndSave(a, 0, 64, 0, null);
+                        yield new ToolResult(true, preview);
+                    }
+                    String preview = callOnServerThread(() -> {
+                        AtmospherePlayerEntity p = playerSupplier.get();
+                        int defX = 0, defY = 64, defZ = 0;
+                        BuildBlueprintVisualizer.WorldTerrainProbe probe = null;
+                        if (p != null && !p.isRemoved()) {
+                            var look = p.getLookAngle();
+                            defX = (int) Math.floor(p.getX() + look.x * 3.0);
+                            defY = p.getBlockY();
+                            defZ = (int) Math.floor(p.getZ() + look.z * 3.0);
+                            probe = p.getController().createTerrainProbe();
+                        }
+                        String out = blueprintVisualizer.previewAndSave(a, defX, defY, defZ, probe);
+                        BuildBlueprintVisualizer.CompiledBlueprint bp = blueprintVisualizer.getBlueprint(optStr(a, "name", "structure"));
+                        if (bp != null && p != null && !p.isRemoved()) {
+                            p.getController().showBlueprintHologram(bp);
+                            p.getController().aimGazeAt(
+                                    bp.originX + bp.sizeX * 0.5,
+                                    bp.originY + bp.sizeY * 0.5,
+                                    bp.originZ + bp.sizeZ * 0.5,
+                                    18.0F
+                            );
+                        }
+                        return out;
+                    });
+                    yield new ToolResult(true, preview);
+                }
+                case "mc_build_blueprint", "build_blueprint" -> {
+                    String bpName = optStr(a, "name", "structure");
+                    BuildBlueprintVisualizer.CompiledBlueprint bp = blueprintVisualizer.getBlueprint(bpName);
+                    if (bp == null || bp.totalBlocks() == 0) {
+                        yield new ToolResult(false, "Blueprint '" + bpName + "' not found. Design and preview it first with `mc_preview_build(name=\"" + bpName + "\", ...)`.");
+                    }
+                    Boolean flyOpt = a.has("fly") && !a.get("fly").isJsonNull() ? optBool(a, "fly", false) : null;
+                    String tempoOpt = optStr(a, "tempo", "");
+                    spendProportionalEnergy(bp.totalBlocks(), tempoOpt);
+                    String built = awaitPhysicalPlayerTask(p -> {
+                        syncControllerEnergyFromLocalStore(p);
+                        return p.getController().enqueueChunkedPlacements(bp.orderedWorldPlacements(), flyOpt, tempoOpt);
+                    }, 75);
+                    yield new ToolResult(true, built);
+                }
                 case "mc_craft_item", "mc_craft" -> new ToolResult(true, awaitPhysicalPlayerTask(p ->
                         p.getController().enqueueCraftItem(
                                 optStr(a, "item", ""),
@@ -418,6 +567,22 @@ public final class AgentToolkit {
         });
         CompletableFuture<String> physicalFuture = kickoff.get(5, TimeUnit.SECONDS);
         return physicalFuture.get(timeoutSec, TimeUnit.SECONDS);
+    }
+
+    private void syncControllerEnergyFromLocalStore(AtmospherePlayerEntity p) {
+        if (!config.isWorldModeActive()) {
+            double e = memoryStore.applyPassiveRecharge(System.currentTimeMillis()).energy;
+            p.getController().setCurrentEnergy(e);
+        }
+    }
+
+    private void spendProportionalEnergy(int blockCount, String tempo) {
+        if (blockCount <= 4) return;
+        double mult = ("burst".equalsIgnoreCase(tempo) || "fast".equalsIgnoreCase(tempo)) ? 0.00035 : 0.00018;
+        double cost = Math.min(0.12, blockCount * mult);
+        AgentMemoryStore.MindState st = memoryStore.loadMindState();
+        st.energy = Math.max(0.06, st.energy - cost);
+        memoryStore.saveMindState(st);
     }
 
     private String requirePlayerOnServer(java.util.function.Function<AtmospherePlayerEntity, String> action) throws Exception {

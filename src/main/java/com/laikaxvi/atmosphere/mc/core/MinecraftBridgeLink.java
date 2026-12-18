@@ -184,6 +184,17 @@ public final class MinecraftBridgeLink {
                 if (!raw.startsWith("{")) continue;
                 JsonObject reply = JsonParser.parseString(raw).getAsJsonObject();
 
+                // 0. Sync live mental/physical energy from the Android World down into PlayerActionController
+                if (reply.has("energy") && !reply.get("energy").isJsonNull()) {
+                    try {
+                        double remoteEnergy = reply.get("energy").getAsDouble();
+                        AtmospherePlayerEntity botNow = playerSupplier.get();
+                        if (botNow != null && !botNow.isRemoved()) {
+                            botNow.getController().setCurrentEnergy(remoteEnergy);
+                        }
+                    } catch (Exception ignored) {}
+                }
+
                 // 1. Broadcast any direct/autonomous chats queued by the Android World
                 if (reply.has("chats") && reply.get("chats").isJsonArray()) {
                     for (JsonElement el : reply.getAsJsonArray("chats")) {

@@ -18,6 +18,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -274,5 +275,61 @@ class AtmosphereMinecraftTest {
         } finally {
             srv.stop(0);
         }
+    }
+
+    @Test
+    void blueprintVisualizerRendersElevationsIsometricPngAndAuditsDoorwaysAndFloatingBlocks(@TempDir Path tmpDir) {
+        AtmosphereConfig cfg = AtmosphereConfig.load(tmpDir.resolve("atmosphere.json"));
+        AgentMemoryStore store = new AgentMemoryStore(tmpDir.resolve("atmosphere"));
+        JvmContainerBridge jvm = new JvmContainerBridge();
+        AgentToolkit tk = new AgentToolkit(cfg, store, jvm, () -> null, () -> null, s -> {});
+
+        // 1. Sealed cabin WITHOUT a doorway + 1 floating block -> Structural critic must flag both!
+        JsonObject flawedCabin = JsonParser.parseString("""
+                {
+                  "name": "flawed_box",
+                  "shapes": [
+                    {"type": "floor", "block": "cobblestone", "x1": 0, "y1": 0, "z1": 0, "x2": 4, "y2": 0, "z2": 4},
+                    {"type": "walls", "block": "oak_planks", "x1": 0, "y1": 1, "z1": 0, "x2": 4, "y2": 3, "z2": 4},
+                    {"type": "set", "block": "torch", "x": 2, "y": 7, "z": 2}
+                  ]
+                }
+                """).getAsJsonObject();
+        AgentToolkit.ToolResult badPreview = tk.executeTool("mc_preview_build", flawedCabin);
+        assertTrue(badPreview.ok());
+        assertTrue(badPreview.output().contains("floating block"), "Expected floating block warning:\n" + badPreview.output());
+        assertTrue(badPreview.output().contains("NO 2-block-tall doorway"), "Expected missing doorway warning:\n" + badPreview.output());
+
+        // 2. Proper cabin with cobblestone floor, oak plank walls, corner log pillars, glass windows, 1x2 doorway & gable roof
+        JsonObject goodCabin = JsonParser.parseString("""
+                {
+                  "name": "oak_cabin",
+                  "origin_x": 100,
+                  "origin_y": 64,
+                  "origin_z": 200,
+                  "shapes": [
+                    {"type": "floor", "block": "cobblestone", "x1": 0, "y1": 0, "z1": 0, "x2": 6, "y2": 0, "z2": 6},
+                    {"type": "walls", "block": "oak_planks", "x1": 0, "y1": 1, "z1": 0, "x2": 6, "y2": 3, "z2": 6},
+                    {"type": "pillars", "block": "oak_log", "x1": 0, "y1": 1, "z1": 0, "x2": 6, "y2": 3, "z2": 6},
+                    {"type": "doorway", "x": 3, "y": 1, "z": 0, "width": 1, "height": 2},
+                    {"type": "window", "block": "glass_pane", "x1": 0, "y1": 2, "z1": 2, "x2": 0, "y2": 2, "z2": 4},
+                    {"type": "gable_roof", "block": "oak_stairs", "gable_block": "oak_planks", "x1": 0, "y1": 4, "z1": 0, "x2": 6, "y2": 4, "z2": 6}
+                  ]
+                }
+                """).getAsJsonObject();
+        AgentToolkit.ToolResult goodPreview = tk.executeTool("mc_preview_build", goodCabin);
+        assertTrue(goodPreview.ok());
+        assertTrue(goodPreview.output().contains("Architectural check passed"), "Expected clean architectural pass:\n" + goodPreview.output());
+        assertTrue(goodPreview.output().contains("[Front Elevation"), "Expected Front Elevation view");
+        assertTrue(goodPreview.output().contains("[Horizontal Floorplan Slices"), "Expected floorplan slices");
+
+        Path pngFile = tmpDir.resolve("atmosphere/blueprints/oak_cabin.png");
+        assertTrue(Files.isRegularFile(pngFile), "Expected shaded 3D isometric PNG at " + pngFile);
+
+        var compiled = tk.getBlueprintVisualizer().getBlueprint("oak_cabin");
+        assertNotNull(compiled);
+        assertTrue(compiled.totalBlocks() >= 99, "Expected rich 99+ block cabin blueprint, got " + compiled.totalBlocks());
+        var ordered = compiled.orderedWorldPlacements();
+        assertEquals(64, ordered.get(0).y(), "Bottom-up build order must start at foundation Y=64");
     }
 }
