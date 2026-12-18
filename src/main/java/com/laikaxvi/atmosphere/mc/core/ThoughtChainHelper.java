@@ -165,6 +165,7 @@ public final class ThoughtChainHelper {
 
         List<String> kept = new ArrayList<>();
         List<Set<String>> seenWords = new ArrayList<>();
+        List<Set<String>> seenTrigrams = new ArrayList<>();
         int proseCount = 0;
 
         for (String b : blocks) {
@@ -178,11 +179,13 @@ public final class ThoughtChainHelper {
                 continue;
             }
             Set<String> words = contentWords(block);
+            Set<String> tris = charTrigrams(block);
             boolean duplicate = false;
             if (words.size() >= 4) {
-                double thresh = proseCount >= 3 ? 0.40 : 0.54;
-                for (Set<String> prev : seenWords) {
-                    if (jaccard(words, prev) >= thresh) {
+                double wordThresh = proseCount >= 3 ? 0.40 : 0.50;
+                double triThresh = proseCount >= 3 ? 0.44 : 0.54;
+                for (int i = 0; i < seenWords.size(); i++) {
+                    if (jaccard(words, seenWords.get(i)) >= wordThresh || jaccard(tris, seenTrigrams.get(i)) >= triThresh) {
                         duplicate = true;
                         break;
                     }
@@ -197,7 +200,10 @@ public final class ThoughtChainHelper {
                 if (novelRatio < 0.55) continue;
             }
             kept.add(block);
-            if (!words.isEmpty()) seenWords.add(words);
+            if (!words.isEmpty()) {
+                seenWords.add(words);
+                seenTrigrams.add(tris);
+            }
             proseCount++;
         }
         return kept.isEmpty() ? trimmed : String.join("\n\n", kept);
@@ -230,6 +236,19 @@ public final class ThoughtChainHelper {
         while (m.find()) {
             String w = m.group();
             if (!STOP_WORDS.contains(w)) out.add(w);
+        }
+        return out;
+    }
+
+    private static Set<String> charTrigrams(String text) {
+        String clean = text.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9 ]+", " ").replaceAll("\\s+", " ").trim();
+        Set<String> out = new HashSet<>();
+        if (clean.length() < 6) {
+            if (!clean.isEmpty()) out.add(clean);
+            return out;
+        }
+        for (int i = 0; i <= clean.length() - 3; i++) {
+            out.add(clean.substring(i, i + 3));
         }
         return out;
     }
