@@ -1,0 +1,67 @@
+name: Build & Release Atmosphere Minecraft Mod (Fabric 1.21.1)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: atmosphere-mc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-mod:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.8.2"
+
+      - name: Run unit tests & build Fabric 1.21.1 remapped JAR
+        run: |
+          gradle test build --no-daemon
+          JAR=$(find build/libs -maxdepth 1 -type f -name "atmosphere-minecraft-*.jar" ! -name "*-sources.jar" ! -name "*-dev.jar" | head -n 1)
+          echo "Built mod JAR: $JAR"
+          cp "$JAR" atmosphere-minecraft-1.21.1.jar
+          ls -lh atmosphere-minecraft-1.21.1.jar
+
+      - name: Upload mod JAR artifact
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: atmosphere-minecraft-1.21.1
+          path: atmosphere-minecraft-1.21.1.jar
+          retention-days: 3
+
+      - name: Publish rolling 'latest' mod release on main
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Atmosphere Minecraft Mod (Fabric 1.21.1 — build ${{ github.run_number }})"
+          body: |
+            ## Atmosphere for Minecraft (Fabric 1.21.1)
+
+            - **Embodied Player Entity:** Real server-side player entity (`AtmospherePlayerEntity`) that walks, sprints, jumps, mines, places blocks, crafts, fights, eats, opens chests, and talks in game chat.
+            - **Hybrid Backend (Standalone + Atmosphere World):** Connect directly to Abliteration.ai / OpenAI / local GGUF (`/atm apikey <key> [baseUrl] [model]`) OR pair with an Android/Windows Atmosphere World (`/atm pair <6-char-code-or-atmpair>`).
+            - **Java Container Bridge:** Full reflection, registry inspection, live object access, and in-memory Java 21 compilation/execution inside the Minecraft JVM.
+            - **Uncapped Continuous Autonomy:** Persistent `.agents/` memory, diary, intentions, gentle sleep/wake, follow-up message splitting, and reactive 3s autonomous loop.
+          make_latest: true
+          files: |
+            atmosphere-minecraft-1.21.1.jar
