@@ -200,6 +200,10 @@ public final class MinecraftBridgeLink {
                     JsonArray cmds = reply.getAsJsonArray("commands");
                     if (!cmds.isEmpty()) {
                         lastRemoteCommandAtMs.set(System.currentTimeMillis());
+                        AtmospherePlayerEntity liveBot = playerSupplier.get();
+                        if (liveBot != null && !liveBot.isRemoved()) {
+                            liveBot.getController().setThinkingAttention(true, null);
+                        }
                         JsonArray results = new JsonArray();
                         for (JsonElement el : cmds) {
                             if (!el.isJsonObject()) continue;

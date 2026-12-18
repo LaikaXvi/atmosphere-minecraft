@@ -265,6 +265,12 @@ class AtmosphereMinecraftTest {
             AgentToolkit.ToolResult timeRes = tk.executeTool("get_time", new JsonObject());
             assertTrue(timeRes.ok());
             assertTrue(timeRes.output().contains("Real-world time:"));
+
+            // 3. Humanized async physical tools report clean status when server is offline in unit test
+            JsonObject placeArgs = JsonParser.parseString("{\"x\":10,\"y\":65,\"z\":10,\"block\":\"dirt\"}").getAsJsonObject();
+            AgentToolkit.ToolResult offlinePlace = tk.executeTool("mc_place_block", placeArgs);
+            assertTrue(offlinePlace.ok());
+            assertTrue(offlinePlace.output().contains("not currently running"));
         } finally {
             srv.stop(0);
         }

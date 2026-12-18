@@ -240,14 +240,13 @@ public final class AgentToolkit {
             return switch (name) {
                 case "mc_observe" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().observeSurroundings(optInt(a, "radius", 14))));
-                case "mc_move_to" -> new ToolResult(true, requirePlayerOnServer(p -> {
+                case "mc_move_to" -> new ToolResult(true, awaitPhysicalPlayerTask(p -> {
                     double x = optDouble(a, "x", p.getX());
                     double y = optDouble(a, "y", p.getY());
                     double z = optDouble(a, "z", p.getZ());
                     boolean sp = optBool(a, "sprint", true);
-                    p.getController().moveTo(x, y, z, sp);
-                    return String.format(Locale.US, "Moving toward (%.1f, %.1f, %.1f) [sprint=%s].", x, y, z, sp);
-                }));
+                    return p.getController().enqueueMoveTo(x, y, z, sp);
+                }, 25));
                 case "mc_follow_player", "mc_follow" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().followPlayer(optStr(a, "player", optStr(a, "name", "")), optDouble(a, "distance", 3.0))));
                 case "mc_stop_movement", "mc_stop" -> new ToolResult(true, requirePlayerOnServer(p -> {
@@ -256,26 +255,45 @@ public final class AgentToolkit {
                 }));
                 case "mc_look_at" -> new ToolResult(true, requirePlayerOnServer(p -> {
                     p.getController().lookAt(optDouble(a, "x", p.getX()), optDouble(a, "y", p.getEyeY()), optDouble(a, "z", p.getZ()));
-                    return "Looking toward target.";
+                    return "Turning gaze toward target.";
                 }));
-                case "mc_mine_block", "mc_mine" -> new ToolResult(true, requirePlayerOnServer(p -> {
+                case "mc_mine_block", "mc_mine" -> new ToolResult(true, awaitPhysicalPlayerTask(p -> {
                     if (a.has("x") && a.has("y") && a.has("z")) {
-                        return p.getController().mineBlock(optInt(a, "x", p.getBlockX()), optInt(a, "y", p.getBlockY()), optInt(a, "z", p.getBlockZ()));
+                        return p.getController().enqueueMineBlockAt(
+                                optInt(a, "x", p.getBlockX()),
+                                optInt(a, "y", p.getBlockY()),
+                                optInt(a, "z", p.getBlockZ())
+                        );
                     }
-                    return p.getController().mineBlocksByQuery(optStr(a, "block", optStr(a, "item", "")), optInt(a, "count", 1));
-                }));
-                case "mc_place_block", "mc_place" -> new ToolResult(true, requirePlayerOnServer(p ->
-                        p.getController().placeBlock(optInt(a, "x", p.getBlockX()), optInt(a, "y", p.getBlockY()), optInt(a, "z", p.getBlockZ()),
-                                optStr(a, "block", optStr(a, "item", "")))));
-                case "mc_craft_item", "mc_craft" -> new ToolResult(true, requirePlayerOnServer(p ->
-                        p.getController().craftItem(optStr(a, "item", ""), optInt(a, "times", optInt(a, "count", 1)))));
+                    return p.getController().enqueueMineBlocksByQuery(
+                            optStr(a, "block", optStr(a, "item", "")),
+                            optInt(a, "count", 1)
+                    );
+                }, 42));
+                case "mc_place_block", "mc_place" -> new ToolResult(true, awaitPhysicalPlayerTask(p ->
+                        p.getController().enqueuePlaceBlock(
+                                optInt(a, "x", p.getBlockX()),
+                                optInt(a, "y", p.getBlockY()),
+                                optInt(a, "z", p.getBlockZ()),
+                                optStr(a, "block", optStr(a, "item", ""))
+                        ), 20));
+                case "mc_craft_item", "mc_craft" -> new ToolResult(true, awaitPhysicalPlayerTask(p ->
+                        p.getController().enqueueCraftItem(
+                                optStr(a, "item", ""),
+                                optInt(a, "times", optInt(a, "count", 1))
+                        ), 18));
                 case "mc_equip_item", "mc_equip" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().equipItemOrArmor(optStr(a, "item", ""))));
-                case "mc_eat_food", "mc_eat" -> new ToolResult(true, requirePlayerOnServer(p -> p.getController().eatFood()));
-                case "mc_attack_entity", "mc_attack" -> new ToolResult(true, requirePlayerOnServer(p ->
-                        p.getController().attackEntity(optInt(a, "entity_id", -1), optStr(a, "target", ""))));
-                case "mc_interact_block" -> new ToolResult(true, requirePlayerOnServer(p ->
-                        p.getController().interactBlock(optInt(a, "x", p.getBlockX()), optInt(a, "y", p.getBlockY()), optInt(a, "z", p.getBlockZ()))));
+                case "mc_eat_food", "mc_eat" -> new ToolResult(true, awaitPhysicalPlayerTask(p ->
+                        p.getController().enqueueEatFood(), 15));
+                case "mc_attack_entity", "mc_attack" -> new ToolResult(true, awaitPhysicalPlayerTask(p ->
+                        p.getController().enqueueAttackEntity(optInt(a, "entity_id", -1), optStr(a, "target", "")), 20));
+                case "mc_interact_block", "mc_interact" -> new ToolResult(true, awaitPhysicalPlayerTask(p ->
+                        p.getController().enqueueInteractBlock(
+                                optInt(a, "x", p.getBlockX()),
+                                optInt(a, "y", p.getBlockY()),
+                                optInt(a, "z", p.getBlockZ())
+                        ), 18));
                 case "mc_container_transfer" -> new ToolResult(true, requirePlayerOnServer(p ->
                         p.getController().containerTransfer(optInt(a, "x", p.getBlockX()), optInt(a, "y", p.getBlockY()), optInt(a, "z", p.getBlockZ()),
                                 optStr(a, "action", "take"), optStr(a, "item", ""), optInt(a, "count", 64))));
@@ -361,6 +379,45 @@ public final class AgentToolkit {
             AtmosphereLog.warn("Tool error (" + name + "): " + e.getMessage());
             return new ToolResult(false, "Tool error (" + name + "): " + e.getMessage());
         }
+    }
+
+    /**
+     * Schedules a multi-tick 20-TPS physical task on {@link PlayerActionController} without blocking
+     * the MinecraftServer main thread, then awaits physical completion on the background worker thread.
+     */
+    private String awaitPhysicalPlayerTask(
+            java.util.function.Function<AtmospherePlayerEntity, CompletableFuture<String>> taskFactory,
+            long timeoutSec
+    ) throws Exception {
+        MinecraftServer srv = serverSupplier.get();
+        if (srv != null && srv.isSameThread()) {
+            // Never block the server tick thread if invoked synchronously from a JVM eval snippet
+            AtmospherePlayerEntity p = playerSupplier.get();
+            if (p == null || p.isRemoved()) {
+                return "Embodied player is not currently spawned in the world (run `/atm spawn` or wait for world join).";
+            }
+            taskFactory.apply(p);
+            return "Queued physical action on 20-TPS controller.";
+        }
+        CompletableFuture<CompletableFuture<String>> kickoff = new CompletableFuture<>();
+        if (srv == null) {
+            return "Minecraft server is not currently running.";
+        }
+        srv.execute(() -> {
+            try {
+                AtmospherePlayerEntity p = playerSupplier.get();
+                if (p == null || p.isRemoved()) {
+                    kickoff.complete(CompletableFuture.completedFuture(
+                            "Embodied player is not currently spawned in the world (run `/atm spawn` or wait for world join)."));
+                } else {
+                    kickoff.complete(taskFactory.apply(p));
+                }
+            } catch (Throwable t) {
+                kickoff.completeExceptionally(t);
+            }
+        });
+        CompletableFuture<String> physicalFuture = kickoff.get(5, TimeUnit.SECONDS);
+        return physicalFuture.get(timeoutSec, TimeUnit.SECONDS);
     }
 
     private String requirePlayerOnServer(java.util.function.Function<AtmospherePlayerEntity, String> action) throws Exception {

@@ -119,16 +119,23 @@ public final class ContinuousAutonomyLoop {
         st.currentFocus = "Talking with " + speakerName;
         memoryStore.saveMindState(st);
 
+        // Immediately turn attentive gaze toward the speaking player while thinking
+        AtmospherePlayerEntity liveBot = playerSupplier.get();
+        if (liveBot != null && !liveBot.isRemoved()) {
+            liveBot.getController().setThinkingAttention(true, speakerName);
+        }
+
         worker.submit(() -> {
             try {
                 AtmospherePlayerEntity bot = playerSupplier.get();
-                String bodyCtx = (bot != null && !bot.isRemoved())
-                        ? String.format(Locale.US, " [Your body '%s' is at (%.1f, %.1f, %.1f) HP=%.1f Hunger=%d]",
-                        bot.getGameProfile().getName(), bot.getX(), bot.getY(), bot.getZ(),
-                        bot.getHealth(), bot.getFoodData().getFoodLevel())
-                        : "";
+                String bodyCtx = "";
+                if (bot != null && !bot.isRemoved()) {
+                    bodyCtx = String.format(Locale.US, " [Your body '%s' is at (%.1f, %.1f, %.1f) HP=%.1f Hunger=%d Pose=%s]",
+                            bot.getGameProfile().getName(), bot.getX(), bot.getY(), bot.getZ(),
+                            bot.getHealth(), bot.getFoodData().getFoodLevel(), bot.getPose().name());
+                }
                 String prompt = "[Minecraft In-Game Chat from " + speakerName + "]" + bodyCtx + ": " + message
-                        + "\n(Use your `mc_*` / `jvm_*` tools to observe or act in the world if helpful, then reply naturally in concise, grounded sentences without repeating yourself.)";
+                        + "\n(Call `mc_observe` if you haven't checked your exact posture, headroom, and surroundings recently; execute physical actions step-by-step and reply naturally without repeating yourself.)";
                 AtmosphereAgentEngine.TurnOutcome res = engine.runTurn(
                         prompt,
                         true,
@@ -139,6 +146,10 @@ public final class ContinuousAutonomyLoop {
                     chatBroadcaster.accept(res.reply());
                 }
             } finally {
+                AtmospherePlayerEntity botAfter = playerSupplier.get();
+                if (botAfter != null && !botAfter.isRemoved()) {
+                    botAfter.getController().setThinkingAttention(false, speakerName);
+                }
                 long end = System.currentTimeMillis();
                 AgentMemoryStore.MindState after = memoryStore.loadMindState();
                 after.lastUserActivityMs = end;
@@ -213,6 +224,10 @@ public final class ContinuousAutonomyLoop {
         if (!cycleInFlight.compareAndSet(false, true)) return;
         cancelActiveCycle.set(false);
         long t0 = System.currentTimeMillis();
+        AtmospherePlayerEntity activeBot = playerSupplier.get();
+        if (activeBot != null && !activeBot.isRemoved()) {
+            activeBot.getController().setThinkingAttention(true, null);
+        }
         try {
             AgentMemoryStore.MindState before = memoryStore.loadMindState();
             String wakeNote = before.nextWakeReason;
@@ -302,6 +317,10 @@ public final class ContinuousAutonomyLoop {
                 triggerImmediateCheck(ACTIVE_CONTINUATION_MS + 100L);
             }
         } finally {
+            AtmospherePlayerEntity doneBot = playerSupplier.get();
+            if (doneBot != null && !doneBot.isRemoved()) {
+                doneBot.getController().setThinkingAttention(false, null);
+            }
             cycleInFlight.set(false);
         }
     }
