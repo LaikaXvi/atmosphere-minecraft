@@ -43,7 +43,9 @@ class AtmosphereMinecraftTest {
         assertTrue(diary.contains(longThought), "Full multi-hundred-char thought must not be truncated");
 
         long t0 = 1_000_000L;
-        store.saveMindState(new AgentMemoryStore.MindState() {{ energy = 0.25; }});
+        AgentMemoryStore.MindState init = new AgentMemoryStore.MindState();
+        init.energy = 0.25;
+        store.saveMindState(init);
         store.enterSleep(40, "Nighttime rest", t0);
         assertTrue(store.loadMindState().isSleeping(t0 + 5_000L));
 
