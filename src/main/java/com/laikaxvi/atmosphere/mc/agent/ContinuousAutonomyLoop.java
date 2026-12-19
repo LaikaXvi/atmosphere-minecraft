@@ -4,6 +4,7 @@ import com.laikaxvi.atmosphere.mc.core.AgentMemoryStore;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereLog;
 import com.laikaxvi.atmosphere.mc.core.MinecraftBridgeLink;
+import com.laikaxvi.atmosphere.mc.core.WorldObservationHarness;
 import com.laikaxvi.atmosphere.mc.player.AtmospherePlayerEntity;
 import net.minecraft.world.damagesource.DamageSource;
 
@@ -129,13 +130,26 @@ public final class ContinuousAutonomyLoop {
             try {
                 AtmospherePlayerEntity bot = playerSupplier.get();
                 String bodyCtx = "";
+                String spatialBrief = "";
                 if (bot != null && !bot.isRemoved()) {
                     bodyCtx = String.format(Locale.US, " [Your body '%s' is at (%.1f, %.1f, %.1f) HP=%.1f Hunger=%d Pose=%s]",
                             bot.getGameProfile().getName(), bot.getX(), bot.getY(), bot.getZ(),
                             bot.getHealth(), bot.getFoodData().getFoodLevel(), bot.getPose().name());
+                    try {
+                        CompletableFuture<String> briefFut = new CompletableFuture<>();
+                        bot.server.execute(() -> {
+                            try {
+                                briefFut.complete(WorldObservationHarness.buildLiveChatSpatialBrief(bot, speakerName));
+                            } catch (Throwable t) {
+                                briefFut.complete("");
+                            }
+                        });
+                        spatialBrief = briefFut.get(2, TimeUnit.SECONDS);
+                    } catch (Exception ignored) {}
                 }
                 String prompt = "[Minecraft In-Game Chat from " + speakerName + "]" + bodyCtx + ": " + message
-                        + "\n(Call `mc_observe` if you haven't checked your exact posture, headroom, and surroundings recently; execute physical actions step-by-step and reply naturally without repeating yourself.)";
+                        + spatialBrief
+                        + "\n(Use `mc_observe` for the 2D radar map & compass, `mc_inspect_area` to inspect 3D slices of any spot/building, and `mc_remove_structure` whenever removing a building so 100% of the structure is removed with ZERO terrain craters!)";
                 AtmosphereAgentEngine.TurnOutcome res = engine.runTurn(
                         prompt,
                         true,

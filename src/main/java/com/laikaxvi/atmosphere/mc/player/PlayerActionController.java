@@ -1,6 +1,7 @@
 package com.laikaxvi.atmosphere.mc.player;
 
 import com.laikaxvi.atmosphere.mc.core.BuildBlueprintVisualizer;
+import com.laikaxvi.atmosphere.mc.core.WorldObservationHarness;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
@@ -765,7 +766,7 @@ public final class PlayerActionController {
     // =========================================================================
 
     public String observeSurroundings(int radius) {
-        int r = Math.max(4, Math.min(24, radius));
+        int r = Math.max(4, Math.min(32, radius));
         ServerLevel level = self.serverLevel();
         BlockPos center = self.blockPosition();
         StringBuilder sb = new StringBuilder();
@@ -987,11 +988,74 @@ public final class PlayerActionController {
             sb.append("Notable Nearby Blocks:\n");
             for (var entry : nearestNotable.entrySet()) {
                 BlockPos p = entry.getValue();
-                sb.append(String.format(Locale.US, "  - %s (count=%d, nearest=[%d, %d, %d])\n",
-                        entry.getKey(), blockCounts.getOrDefault(entry.getKey(), 1), p.getX(), p.getY(), p.getZ()));
+                String rel = WorldObservationHarness.describeRelativePosition(
+                        self.getX(), self.getY(), self.getZ(), self.getYRot(),
+                        p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5);
+                sb.append(String.format(Locale.US, "  - %s (count=%d, nearest=[%d, %d, %d] — %s)\n",
+                        entry.getKey(), blockCounts.getOrDefault(entry.getKey(), 1), p.getX(), p.getY(), p.getZ(), rel));
             }
         }
+
+        // 8. 3D Directional Compass, 64m Multi-Ray Vision Cone, Connected Structure Bounds, Speaker Gaze & 2D Spatial Radar Map
+        sb.append('\n').append(WorldObservationHarness.buildPanoramicAndStructureSection(self, r));
         return sb.toString().trim();
+    }
+
+    /**
+     * Zooms in on any target coordinates, relative direction (`ahead`, `left`, `right`, `north`, `east`, ...),
+     * or gaze target (`player_gaze` / `my_gaze`) and renders Front Elevations, Y-Layer Slices, and Connected Structure Bounds
+     * of real existing world blocks!
+     */
+    public String inspectArea(Integer xOpt, Integer yOpt, Integer zOpt, String dirOpt, int distance, int radius) {
+        ServerLevel level = self.serverLevel();
+        WorldObservationHarness.WorldReader reader = WorldObservationHarness.forServerLevel(level, self, Math.max(24, radius + distance));
+        BlockPos target;
+        if (xOpt != null && zOpt != null) {
+            int ty = yOpt != null ? yOpt : WorldObservationHarness.estimateNaturalGroundY(reader, xOpt, self.getBlockY(), zOpt) + 1;
+            target = new BlockPos(xOpt, ty, zOpt);
+        } else if ("player_gaze".equalsIgnoreCase(dirOpt) || "speaker_gaze".equalsIgnoreCase(dirOpt)) {
+            BlockPos pg = resolveHumanPlayerGazeBlock();
+            target = pg != null ? pg : resolveOwnGazeOrOffset("ahead", distance);
+        } else if ("gaze".equalsIgnoreCase(dirOpt) || "my_gaze".equalsIgnoreCase(dirOpt)) {
+            target = resolveOwnGazeOrOffset("ahead", distance);
+        } else if (dirOpt != null && !dirOpt.isBlank()) {
+            int[] off = WorldObservationHarness.offsetForNamedDirection(dirOpt, self.getYRot(), Math.max(1, Math.min(64, distance)));
+            int tx = self.getBlockX() + off[0];
+            int tz = self.getBlockZ() + off[1];
+            int ty = WorldObservationHarness.estimateNaturalGroundY(reader, tx, self.getBlockY(), tz) + 1;
+            target = new BlockPos(tx, ty, tz);
+        } else {
+            BlockPos pg = resolveHumanPlayerGazeBlock();
+            target = pg != null ? pg : resolveOwnGazeOrOffset("ahead", distance);
+        }
+        aimGazeAt(target.getX() + 0.5, target.getY() + 0.5, target.getZ() + 0.5, 22.0F);
+        return WorldObservationHarness.inspectWorldArea(
+                reader,
+                target.getX(), target.getY(), target.getZ(),
+                radius,
+                self.getBlockX(), self.getBlockY(), self.getBlockZ(), self.getYRot()
+        );
+    }
+
+    private BlockPos resolveHumanPlayerGazeBlock() {
+        ServerPlayer human = attentionPlayerName != null ? findOtherPlayer(attentionPlayerName) : findNearestPlayerWithin(48.0);
+        if (human == null) human = findNearestPlayerWithin(48.0);
+        if (human == null || human.serverLevel() != self.serverLevel()) return null;
+        Vec3 eye = human.getEyePosition();
+        BlockHitResult hit = human.serverLevel().clip(new ClipContext(
+                eye, eye.add(human.getViewVector(1.0F).scale(64.0)), ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, human));
+        return hit.getType() == HitResult.Type.BLOCK ? hit.getBlockPos() : null;
+    }
+
+    private BlockPos resolveOwnGazeOrOffset(String fallbackDir, int dist) {
+        Vec3 eye = self.getEyePosition();
+        BlockHitResult hit = self.serverLevel().clip(new ClipContext(
+                eye, eye.add(self.getViewVector(1.0F).scale(64.0)), ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, self));
+        if (hit.getType() == HitResult.Type.BLOCK) {
+            return hit.getBlockPos();
+        }
+        int[] off = WorldObservationHarness.offsetForNamedDirection(fallbackDir, self.getYRot(), Math.max(2, dist));
+        return self.blockPosition().offset(off[0], 0, off[1]);
     }
 
     private static String blockShortId(ServerLevel level, BlockPos pos) {
@@ -2115,7 +2179,8 @@ public final class PlayerActionController {
     }
 
     /**
-     * Energy-scaled & flight-capable 3D volume / multi-block area clearing (`mc_mine_area`).
+     * Energy-scaled & flight-capable 3D volume / multi-block area clearing (`mc_mine_area`)
+     * with crater & natural-subsoil guardrails.
      */
     public CompletableFuture<String> enqueueMineArea(
             int x1, int y1, int z1,
@@ -2124,24 +2189,66 @@ public final class PlayerActionController {
             Boolean flyOpt,
             String tempoOpt
     ) {
+        return enqueueMineArea(x1, y1, z1, x2, y2, z2, blockFilter, flyOpt, tempoOpt, false, false, false);
+    }
+
+    public CompletableFuture<String> enqueueMineArea(
+            int x1, int y1, int z1,
+            int x2, int y2, int z2,
+            String blockFilter,
+            Boolean flyOpt,
+            String tempoOpt,
+            boolean structuresOnly,
+            boolean includeTerrain,
+            boolean confirmLarge
+    ) {
         CompletableFuture<String> fut = new CompletableFuture<>();
         int minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
         int minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
         int minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
+        long spanX = (long) maxX - minX + 1L;
+        long spanY = (long) maxY - minY + 1L;
+        long spanZ = (long) maxZ - minZ + 1L;
+        long volume = spanX * spanY * spanZ;
+
+        if (!confirmLarge && (spanX > 40 || spanZ > 40 || volume > 12_000L)) {
+            fut.complete(String.format(Locale.US,
+                    "Safety Guardrail Blocked Massive Area Clear: [%d,%d,%d]..[%d,%d,%d] spans %dx%dx%d = %,d blocks! "
+                            + "To cleanly remove an entire building without digging any crater into the earth, call `mc_remove_structure(x, y, z)`. "
+                            + "If you genuinely intend to excavate a massive >12,000-block quarry, pass `confirm_large=true`.",
+                    minX, minY, minZ, maxX, maxY, maxZ, spanX, spanY, spanZ, volume));
+            return fut;
+        }
+
         String filter = blockFilter == null ? "" : blockFilter.trim().toLowerCase(Locale.ROOT).replace("minecraft:", "");
 
         self.server.execute(() -> {
             ServerLevel level = self.serverLevel();
+            WorldObservationHarness.WorldReader reader = WorldObservationHarness.forServerLevel(level, self, 32);
             List<BlockPos> targets = new ArrayList<>();
-            // Top-down clearing (`maxY -> minY`) so gravity blocks & roofs clear cleanly without burying him
-            for (int y = maxY; y >= minY && targets.size() < 512; y--) {
-                for (int z = minZ; z <= maxZ && targets.size() < 512; z++) {
-                    for (int x = minX; x <= maxX && targets.size() < 512; x++) {
+            int structuralCount = 0;
+            int naturalGroundCount = 0;
+            BlockPos sampleStructural = null;
+
+            // Top-down clearing (`maxY -> minY`) up to 8,192 blocks so whole buildings clear completely without stopping halfway!
+            for (int y = maxY; y >= minY && targets.size() < 8192; y--) {
+                for (int z = minZ; z <= maxZ && targets.size() < 8192; z++) {
+                    for (int x = minX; x <= maxX && targets.size() < 8192; x++) {
                         BlockPos bp = new BlockPos(x, y, z);
                         BlockState bs = level.getBlockState(bp);
                         if (bs.isAir() || bs.getDestroySpeed(level, bp) < 0.0F) continue;
                         String id = BuiltInRegistries.BLOCK.getKey(bs.getBlock()).getPath().toLowerCase(Locale.ROOT);
+                        boolean isStruct = WorldObservationHarness.isCoreManMadeBlock(id)
+                                || (WorldObservationHarness.isContextualLogOrTerracotta(id) && WorldObservationHarness.extractConnectedStructureAt(reader, x, y, z, 64) != null);
+                        boolean isNat = WorldObservationHarness.isNaturalGroundBlock(id);
+                        if (structuresOnly && !isStruct) continue;
                         if (filter.isEmpty() || id.equals(filter) || id.contains(filter)) {
+                            if (isStruct) {
+                                structuralCount++;
+                                if (sampleStructural == null) sampleStructural = bp;
+                            } else if (isNat) {
+                                naturalGroundCount++;
+                            }
                             targets.add(bp);
                         }
                     }
@@ -2151,78 +2258,206 @@ public final class PlayerActionController {
                 fut.complete("No matching breakable blocks in [" + minX + "," + minY + "," + minZ + "]..[" + maxX + "," + maxY + "," + maxZ + "].");
                 return;
             }
-            TempoProfile tp = resolveTempoProfile(tempoOpt, targets.size(), flyOpt != null ? flyOpt : flyingEnabled);
-            if (tp.blocksPerBeat() <= 1) {
-                if (flyOpt != null && flyOpt != flyingEnabled) setFlightMode(flyOpt, null);
-                enqueueMinePosList(targets, filter.isEmpty() ? "area" : filter).whenComplete((res, err) ->
-                        fut.complete(err != null ? "Area mine interrupted: " + err.getMessage() : res));
+            // Terrain-Gouge Guardrail: if clearing an unfiltered box that overlaps a building AND >30 natural earth blocks, protect the ground!
+            if (filter.isEmpty() && !structuresOnly && !includeTerrain && structuralCount >= 4 && naturalGroundCount > Math.max(30, structuralCount)) {
+                var detected = sampleStructural != null
+                        ? WorldObservationHarness.extractConnectedStructureAt(reader, sampleStructural.getX(), sampleStructural.getY(), sampleStructural.getZ(), 4096)
+                        : null;
+                String structHint = detected != null
+                        ? String.format(Locale.US, " Detected building bounds here are X=[%d..%d], Y=[%d..%d] (ground Y=%d), Z=[%d..%d] (%d blocks).",
+                        detected.minX(), detected.maxX(), detected.minY(), detected.maxY(), detected.naturalGroundY(), detected.minZ(), detected.maxZ(), detected.totalBlocks())
+                        : "";
+                fut.complete(String.format(Locale.US,
+                        "Terrain Guardrail: Your box [%d,%d,%d]..[%d,%d,%d] contains %d building block(s) AND %d natural earth/terrain blocks (grass/dirt/stone), which would dig a hole next to/under the building!%s "
+                                + "Call `mc_remove_structure(x=%d, y=%d, z=%d)` (or pass `structures_only=true` on `mc_mine_area`) to remove ONLY the building cleanly, or pass `include_terrain=true` if you intentionally want to excavate the ground.",
+                        minX, minY, minZ, maxX, maxY, maxZ, structuralCount, naturalGroundCount, structHint,
+                        sampleStructural != null ? sampleStructural.getX() : minX,
+                        sampleStructural != null ? sampleStructural.getY() : minY,
+                        sampleStructural != null ? sampleStructural.getZ() : minZ));
+                return;
+            }
+            enqueueOrderedBreakTargets(targets, filter.isEmpty() ? "area" : filter, flyOpt, tempoOpt, -9999)
+                    .whenComplete((res, err) -> fut.complete(err != null ? "Area mine interrupted: " + err.getMessage() : res));
+        });
+        return fut;
+    }
+
+    /**
+     * Surgical connected-structure removal (`mc_remove_structure`):
+     * traces 100% of a connected man-made building (both halves, roof, log pillars, windows, doors, torches)
+     * and removes it top-down while leaving natural grass/dirt/stone terrain completely untouched!
+     */
+    public CompletableFuture<String> enqueueRemoveStructure(
+            Integer xOpt, Integer yOpt, Integer zOpt,
+            boolean previewOnly,
+            Boolean flyOpt,
+            String tempoOpt
+    ) {
+        CompletableFuture<String> fut = new CompletableFuture<>();
+        self.server.execute(() -> {
+            ServerLevel level = self.serverLevel();
+            WorldObservationHarness.WorldReader reader = WorldObservationHarness.forServerLevel(level, self, 36);
+            WorldObservationHarness.DetectedStructure target = null;
+
+            if (xOpt != null && yOpt != null && zOpt != null) {
+                target = WorldObservationHarness.extractConnectedStructureAt(reader, xOpt, yOpt, zOpt, 4096);
+            } else if (xOpt != null && zOpt != null) {
+                int gy = WorldObservationHarness.estimateNaturalGroundY(reader, xOpt, self.getBlockY(), zOpt);
+                target = WorldObservationHarness.extractConnectedStructureAt(reader, xOpt, gy + 1, zOpt, 4096);
+            } else {
+                // 1. Check what the speaking / nearest human player is looking at
+                BlockPos humanHit = resolveHumanPlayerGazeBlock();
+                if (humanHit != null) {
+                    target = WorldObservationHarness.extractConnectedStructureAt(reader, humanHit.getX(), humanHit.getY(), humanHit.getZ(), 4096);
+                }
+                // 2. Check what our own eye raycast is looking at
+                if (target == null) {
+                    Vec3 eye = self.getEyePosition();
+                    BlockHitResult myHit = level.clip(new ClipContext(
+                            eye, eye.add(self.getViewVector(1.0F).scale(64.0)), ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, self));
+                    if (myHit.getType() == HitResult.Type.BLOCK) {
+                        BlockPos hp = myHit.getBlockPos();
+                        target = WorldObservationHarness.extractConnectedStructureAt(reader, hp.getX(), hp.getY(), hp.getZ(), 4096);
+                    }
+                }
+                // 3. Fallback to nearest detected structure within 24m
+                if (target == null) {
+                    List<WorldObservationHarness.DetectedStructure> near = WorldObservationHarness.detectNearbyStructures(
+                            reader, self.getBlockX(), self.getBlockY(), self.getBlockZ(), 24);
+                    if (!near.isEmpty()) target = near.get(0);
+                }
+            }
+
+            if (target == null || target.totalBlocks() == 0) {
+                fut.complete("No man-made structure detected at that location (only natural terrain/air). Call `mc_observe` or `mc_inspect_area` to see exact coordinates of nearby buildings.");
                 return;
             }
 
-            taskQueue.addLast(new EmbodiedTask() {
-                private int cursor = 0;
-                private int waitTicks = 0;
-                private int walkTicks = 0;
-                private int brokenCount = 0;
-                private boolean init = false;
+            final var found = target;
+            if (previewOnly) {
+                fut.complete(String.format(Locale.US,
+                        "Structure Demolition Preview: %dx%dx%d (%d structural blocks) at X=[%d..%d], Y=[%d..%d] (natural ground Y=%d), Z=[%d..%d] | Materials: %s. "
+                                + "Call `mc_remove_structure(x=%d, y=%d, z=%d, preview_only=false)` to remove 100%% of it cleanly.",
+                        found.sizeX(), found.sizeY(), found.sizeZ(), found.totalBlocks(),
+                        found.minX(), found.maxX(), found.minY(), found.maxY(), found.naturalGroundY(), found.minZ(), found.maxZ(),
+                        found.topMaterialsSummary(8), found.minX(), found.minY(), found.minZ()));
+                return;
+            }
 
-                @Override
-                public boolean tick() {
-                    if (!init) {
-                        init = true;
-                        if (flyOpt != null && flyOpt != flyingEnabled) setFlightMode(flyOpt, 2.0);
-                        if (tempoOpt != null && !tempoOpt.isBlank()) setPreferredTempo(tempoOpt);
-                    }
-                    if (waitTicks > 0) {
-                        waitTicks--;
-                        return false;
-                    }
-                    TempoProfile curTp = resolveTempoProfile(tempoOpt, targets.size(), flyingEnabled);
-                    while (cursor < targets.size() && level.getBlockState(targets.get(cursor)).isAir()) {
-                        cursor++;
-                    }
-                    if (cursor >= targets.size()) {
-                        fut.complete(String.format(Locale.US, "Cleared %d block(s) [tempo=%s, chunk=%d/beat, energy=%d%%].",
-                                brokenCount, curTp.mode(), curTp.blocksPerBeat(), (int) Math.round(currentEnergy * 100)));
-                        return true;
-                    }
-                    int end = Math.min(targets.size(), cursor + curTp.blocksPerBeat());
-                    BlockPos lead = targets.get(cursor);
-                    Vec3 leadVec = Vec3.atCenterOf(lead);
-                    self.setSprinting(false);
-                    aimGazeAt(leadVec.x, leadVec.y, leadVec.z, 25.0F);
-                    selectBestToolFor(level.getBlockState(lead));
+            enqueueOrderedBreakTargets(found.orderedDemolitionPositions(), "structure", flyOpt, tempoOpt, found.naturalGroundY())
+                    .whenComplete((res, err) -> {
+                        if (err != null) {
+                            fut.complete("Structure removal interrupted: " + err.getMessage());
+                        } else {
+                            fut.complete(String.format(Locale.US,
+                                    "Cleanly removed entire %dx%dx%d structure (X=[%d..%d], Y=[%d..%d], Z=[%d..%d]) — %s Natural ground (Y=%d) left completely intact!",
+                                    found.sizeX(), found.sizeY(), found.sizeZ(),
+                                    found.minX(), found.maxX(), found.minY(), found.maxY(), found.minZ(), found.maxZ(),
+                                    res, found.naturalGroundY()));
+                        }
+                    });
+        });
+        return fut;
+    }
 
-                    for (int i = cursor; i < end; i++) {
-                        BlockPos bp = targets.get(i);
-                        if (!level.getBlockState(bp).isAir() && level.getBlockState(bp).getDestroySpeed(level, bp) >= 0.0F) {
-                            if (self.gameMode.destroyBlock(bp)) {
-                                brokenCount++;
-                                collectNearbyDrops(bp, 4.5);
+    private CompletableFuture<String> enqueueOrderedBreakTargets(
+            List<BlockPos> targets,
+            String label,
+            Boolean flyOpt,
+            String tempoOpt,
+            int restoreFlushGrassAtY
+    ) {
+        CompletableFuture<String> fut = new CompletableFuture<>();
+        ServerLevel level = self.serverLevel();
+        TempoProfile tp = resolveTempoProfile(tempoOpt, targets.size(), flyOpt != null ? flyOpt : flyingEnabled);
+        if (tp.blocksPerBeat() <= 1 && targets.size() <= 24) {
+            if (flyOpt != null && flyOpt != flyingEnabled) setFlightMode(flyOpt, null);
+            enqueueMinePosList(targets, label).whenComplete((res, err) ->
+                    fut.complete(err != null ? "Interrupted: " + err.getMessage() : res));
+            return fut;
+        }
+
+        taskQueue.addLast(new EmbodiedTask() {
+            private int cursor = 0;
+            private int waitTicks = 0;
+            private int brokenCount = 0;
+            private int restoredGrass = 0;
+            private boolean init = false;
+
+            @Override
+            public boolean tick() {
+                if (!init) {
+                    init = true;
+                    if (flyOpt != null && flyOpt != flyingEnabled) setFlightMode(flyOpt, 2.0);
+                    if (tempoOpt != null && !tempoOpt.isBlank()) setPreferredTempo(tempoOpt);
+                }
+                if (waitTicks > 0) {
+                    waitTicks--;
+                    return false;
+                }
+                TempoProfile curTp = resolveTempoProfile(tempoOpt, targets.size(), flyingEnabled);
+                int chunkSize = Math.max(curTp.blocksPerBeat(), targets.size() > 80 ? 8 : 2);
+                while (cursor < targets.size() && level.getBlockState(targets.get(cursor)).isAir()) {
+                    cursor++;
+                }
+                if (cursor >= targets.size()) {
+                    fut.complete(formatDone(curTp));
+                    return true;
+                }
+                int end = Math.min(targets.size(), cursor + chunkSize);
+                BlockPos lead = targets.get(cursor);
+                Vec3 leadVec = Vec3.atCenterOf(lead);
+                self.setSprinting(false);
+                aimGazeAt(leadVec.x, leadVec.y, leadVec.z, 25.0F);
+                selectBestToolFor(level.getBlockState(lead));
+
+                for (int i = cursor; i < end; i++) {
+                    BlockPos bp = targets.get(i);
+                    BlockState curState = level.getBlockState(bp);
+                    if (!curState.isAir() && curState.getDestroySpeed(level, bp) >= 0.0F) {
+                        if (self.gameMode.destroyBlock(bp)) {
+                            brokenCount++;
+                            collectNearbyDrops(bp, 4.5);
+                            if (bp.getY() == restoreFlushGrassAtY && hasAdjacentGrassAtSameY(level, bp)) {
+                                level.setBlock(bp, Blocks.GRASS_BLOCK.defaultBlockState(), 3);
+                                restoredGrass++;
                             }
                         }
                     }
-                    self.swing(InteractionHand.MAIN_HAND, true);
-                    cursor = end;
-                    if (cursor >= targets.size()) {
-                        fut.complete(String.format(Locale.US, "Cleared %d block(s) [tempo=%s, chunk=%d/beat, energy=%d%%].",
-                                brokenCount, curTp.mode(), curTp.blocksPerBeat(), (int) Math.round(currentEnergy * 100)));
-                        return true;
-                    }
-                    waitTicks = Math.max(0, curTp.ticksBetweenBeats() - 1);
-                    return false;
                 }
+                self.swing(InteractionHand.MAIN_HAND, true);
+                cursor = end;
+                if (cursor >= targets.size()) {
+                    fut.complete(formatDone(curTp));
+                    return true;
+                }
+                waitTicks = Math.max(0, curTp.ticksBetweenBeats() - 1);
+                return false;
+            }
 
-                @Override
-                public String description() {
-                    return "Clearing area (" + Math.min(cursor + 1, targets.size()) + "/" + targets.size() + ")";
+            private boolean hasAdjacentGrassAtSameY(ServerLevel lvl, BlockPos p) {
+                int grassNeighbors = 0;
+                for (Direction d : Direction.Plane.HORIZONTAL) {
+                    if (lvl.getBlockState(p.relative(d)).is(Blocks.GRASS_BLOCK)) grassNeighbors++;
                 }
+                return grassNeighbors >= 1 && !lvl.getBlockState(p.below()).isAir();
+            }
 
-                @Override
-                public void cancel(String reason) {
-                    fut.complete(reason + " (cleared " + brokenCount + ").");
-                }
-            });
+            private String formatDone(TempoProfile curTp) {
+                String grassNote = restoredGrass > 0 ? (" (patched " + restoredGrass + " flush grass floor tile(s))") : "";
+                return String.format(Locale.US, "Cleared %d block(s)%s [tempo=%s, chunk=%d/beat, energy=%d%%].",
+                        brokenCount, grassNote, curTp.mode(), Math.max(curTp.blocksPerBeat(), 2), (int) Math.round(currentEnergy * 100));
+            }
+
+            @Override
+            public String description() {
+                return "Clearing " + label + " (" + Math.min(cursor + 1, targets.size()) + "/" + targets.size() + ")";
+            }
+
+            @Override
+            public void cancel(String reason) {
+                fut.complete(reason + " (cleared " + brokenCount + ").");
+            }
         });
         return fut;
     }

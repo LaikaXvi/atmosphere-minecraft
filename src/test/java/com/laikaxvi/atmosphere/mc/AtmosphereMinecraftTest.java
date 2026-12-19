@@ -10,8 +10,10 @@ import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.MinecraftBridgeLink;
 import com.laikaxvi.atmosphere.mc.core.PairingResolver;
 import com.laikaxvi.atmosphere.mc.core.ThoughtChainHelper;
+import com.laikaxvi.atmosphere.mc.core.WorldObservationHarness;
 import com.laikaxvi.atmosphere.mc.jvm.JvmContainerBridge;
 import com.sun.net.httpserver.HttpServer;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -22,7 +24,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -559,5 +563,108 @@ class AtmosphereMinecraftTest {
 
         AgentToolkit.ToolResult ticRes = tk.executeTool("mc_tic", JsonParser.parseString("{\"tic\":\"happy_bounce\"}").getAsJsonObject());
         assertTrue(ticRes.ok());
+    }
+
+    @Test
+    void worldObservationHarnessRendersRadarDetectsExactBuildingBoundsExcludesNaturalEarthAndBlocks500x500Craters() {
+        // Build a synthetic 3D world with flat meadow ground at Y=63, subsoil dirt/stone below, a wild oak tree, and a 7x6x7 cabin
+        Map<String, String> blocks = new HashMap<>();
+        for (int x = 80; x <= 130; x++) {
+            for (int z = 180; z <= 220; z++) {
+                blocks.put(x + ",63," + z, "grass_block");
+                blocks.put(x + ",62," + z, "dirt");
+                blocks.put(x + ",61," + z, "stone");
+            }
+        }
+        // Wild oak tree at (92, 64..69, 198) — must be T on radar and NEVER classified as a man-made building!
+        for (int y = 64; y <= 67; y++) blocks.put("92," + y + ",198", "oak_log");
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                blocks.put((92 + dx) + ",68," + (198 + dz), "oak_leaves");
+            }
+        }
+
+        // Man-made 7x6x7 cabin at X=[108..114], Y=[64..69], Z=[195..201] (including oak_log corner pillars!)
+        for (int x = 108; x <= 114; x++) {
+            for (int z = 195; z <= 201; z++) {
+                blocks.put(x + ",64," + z, "cobblestone");
+                boolean wall = (x == 108 || x == 114 || z == 195 || z == 201);
+                boolean corner = (x == 108 || x == 114) && (z == 195 || z == 201);
+                if (wall) {
+                    for (int y = 65; y <= 67; y++) {
+                        blocks.put(x + "," + y + "," + z, corner ? "oak_log" : "oak_planks");
+                    }
+                }
+                blocks.put(x + ",68," + z, "oak_stairs");
+            }
+        }
+        // Add doorway with 2-block oak_door and glass_pane window + ridge cap at Y=69
+        blocks.put("108,65,198", "oak_door");
+        blocks.put("108,66,198", "oak_door");
+        blocks.put("108,66,196", "glass_pane");
+        for (int z = 195; z <= 201; z++) blocks.put("111,69," + z, "oak_slab");
+
+        WorldObservationHarness.WorldReader world = new WorldObservationHarness.WorldReader() {
+            @Override
+            public String blockPathAt(int x, int y, int z) {
+                return blocks.getOrDefault(x + "," + y + "," + z, "air");
+            }
+
+            @Override
+            public int topNonAirY(int x, int z, int refY) {
+                for (int y = 75; y >= 55; y--) {
+                    if (!"air".equals(blockPathAt(x, y, z))) return y;
+                }
+                return 63;
+            }
+        };
+
+        // 1. Relative direction from observer at (100, 64, 198) facing East (yaw = -90°)
+        String relDir = WorldObservationHarness.describeRelativePosition(100, 64, 198, -90.0F, 111, 64, 198);
+        assertTrue(relDir.contains("East (+X)") && relDir.contains("Dead Ahead"),
+                "Expected East (+X) Dead Ahead, got: " + relDir);
+
+        // 2. Structure detection finds ONLY the 7x6x7 cabin (not natural ground or the wild oak tree!)
+        List<WorldObservationHarness.DetectedStructure> detected =
+                WorldObservationHarness.detectNearbyStructures(world, 100, 64, 198, 24);
+        assertEquals(1, detected.size(), "Must detect exactly 1 man-made building (ignoring grass/dirt/stone and wild tree)");
+        var cabin = detected.get(0);
+        assertEquals(108, cabin.minX());
+        assertEquals(114, cabin.maxX());
+        assertEquals(64, cabin.minY());
+        assertEquals(69, cabin.maxY());
+        assertEquals(195, cabin.minZ());
+        assertEquals(201, cabin.maxZ());
+        assertEquals(63, cabin.naturalGroundY());
+
+        // 3. Surgical extraction from any single wall block extracts 100% of the building (including oak_log corner pillars!)
+        //    top-down and ZERO grass_block / dirt / stone blocks!
+        var extracted = WorldObservationHarness.extractConnectedStructureAt(world, 108, 65, 195, 4096);
+        assertNotNull(extracted);
+        assertEquals(cabin.totalBlocks(), extracted.totalBlocks());
+        assertTrue(extracted.blockCounts().containsKey("oak_log"), "Attached corner oak_log pillars must be removed with the building");
+        assertFalse(extracted.blockCounts().containsKey("grass_block"), "Natural grass_block ground must NEVER be demolished");
+        assertFalse(extracted.blockCounts().containsKey("dirt"), "Natural dirt must NEVER be demolished");
+        assertFalse(extracted.blockCounts().containsKey("stone"), "Natural stone must NEVER be demolished");
+        assertEquals(69, extracted.orderedDemolitionPositions().get(0).getY(), "Demolition must start top-down at roof peak Y=69");
+
+        // 4. Top-down 2D Radar Map & 3D World Area Inspection render clear geometry
+        String radar = WorldObservationHarness.renderTopDownRadarMap(world, 102, 64, 198, -90.0F, 12);
+        assertTrue(radar.contains(">") && radar.contains("W") && radar.contains("T"),
+                "Radar map must show player facing East ('>'), building ('W'), and wild tree ('T'):\n" + radar);
+
+        String areaInspect = WorldObservationHarness.inspectWorldArea(world, 111, 65, 198, 5, 102, 64, 198, -90.0F);
+        assertTrue(areaInspect.contains("Detected Structure Here: 7x6x7") && areaInspect.contains("[Front Elevation"),
+                "mc_inspect_area must report exact 7x6x7 building bounds & Front Elevation:\n" + areaInspect);
+
+        // 5. Massive /fill 500x500 crater guardrail blocks unconfirmed craters while allowing surgical fills
+        String blockedCrater = WorldObservationHarness.checkFillCommandGuardrail(
+                "/fill ~-250 ~-5 ~-250 ~250 ~10 ~250 air", new Vec3(100, 64, 198), false);
+        assertNotNull(blockedCrater, "500x500 /fill air crater MUST be intercepted by guardrail!");
+        assertTrue(blockedCrater.contains("mc_remove_structure"));
+
+        String allowedSmallFill = WorldObservationHarness.checkFillCommandGuardrail(
+                "fill 108 64 195 110 66 197 oak_planks", new Vec3(100, 64, 198), false);
+        assertNull(allowedSmallFill, "Small surgical /fill should execute normally");
     }
 }

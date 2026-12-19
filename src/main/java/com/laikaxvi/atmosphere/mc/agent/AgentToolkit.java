@@ -9,6 +9,7 @@ import com.laikaxvi.atmosphere.mc.core.AtmosphereConfig;
 import com.laikaxvi.atmosphere.mc.core.AtmosphereLog;
 import com.laikaxvi.atmosphere.mc.core.BuildBlueprintVisualizer;
 import com.laikaxvi.atmosphere.mc.core.ThoughtChainHelper;
+import com.laikaxvi.atmosphere.mc.core.WorldObservationHarness;
 import com.laikaxvi.atmosphere.mc.jvm.JvmContainerBridge;
 import com.laikaxvi.atmosphere.mc.player.AtmospherePlayerEntity;
 import net.minecraft.commands.CommandResultCallback;
@@ -90,9 +91,19 @@ public final class AgentToolkit {
     public JsonArray toolDefinitions() {
         JsonArray arr = new JsonArray();
 
-        // 1. Embodied Minecraft Gameplay Tools
-        arr.add(fn("mc_observe", "Observe your 3D surroundings in Minecraft: coordinates, biome, time, weather, health, hunger, full inventory, nearby players, mobs/hostiles, dropped items, and notable blocks (ores, trees, chests, crafting tables).",
-                Map.of("radius", prop("integer", "Scan radius in blocks (4-24, default 14)")), List.of()));
+        // 1. Embodied Minecraft Gameplay & 3D Spatial Observation Tools
+        arr.add(fn("mc_observe", "Observe your 3D surroundings in Minecraft with full spatial & directional awareness: Coordinate Compass (Forward/Back/Left/Right <-> N/S/E/W & ±X/±Z), 64m multi-ray vision cone, Top-Down 2D Spatial Radar Map, exact 3D bounding boxes of nearby buildings/structures, what human players are looking at, health, hunger, and inventory.",
+                Map.of("radius", prop("integer", "Scan radius in blocks (4-32, default 16)")), List.of()));
+        arr.add(fn("mc_inspect_area", "Zoom in and visually inspect existing live world blocks at any coordinates [x, y, z], direction ('ahead', 'left', 'right', 'behind', 'north', 'south', 'east', 'west'), or 'player_gaze' (what the player is pointing/looking at)! Renders Front Elevations, Y-Layer Slices, natural ground Y, and exact connected building bounds.",
+                Map.of("x", prop("integer", "Optional center X"), "y", prop("integer", "Optional center Y"), "z", prop("integer", "Optional center Z"),
+                        "direction", prop("string", "Optional: 'player_gaze', 'my_gaze', 'ahead', 'left', 'right', 'behind', 'north', 'south', 'east', 'west'"),
+                        "distance", prop("integer", "Distance along direction if x/z omitted (default 8)"),
+                        "radius", prop("integer", "Inspection half-width (2-14, default 6)")), List.of()));
+        arr.add(fn("mc_remove_structure", "Surgically remove/demolish 100% of a connected man-made building or structure top-down WITHOUT digging any hole or crater into natural grass/dirt/stone! Pass [x, y, z] of any block on the building, or omit coordinates to target the building the player (or you) is looking at.",
+                Map.of("x", prop("integer", "Optional X of any block on/near the building"), "y", prop("integer", "Optional Y"), "z", prop("integer", "Optional Z"),
+                        "preview_only", prop("boolean", "Optional: true to inspect exact bounds & block count before removing (default false)"),
+                        "fly", prop("boolean", "Optional: true to fly while clearing"),
+                        "tempo", prop("string", "'slow', 'normal', 'fast', 'burst', or 'auto'")), List.of()));
         arr.add(fn("mc_move_to", "Move your physical player body (on foot or in 3D flight!) to target coordinates (x, y, z) at your chosen tempo & energy-scaled speed.",
                 Map.of("x", prop("number", "Target X"), "y", prop("number", "Target Y"), "z", prop("number", "Target Z"),
                         "sprint", prop("boolean", "True to sprint/boost (default true)"),
@@ -118,10 +129,13 @@ public final class AgentToolkit {
                         "shapes", arrayProp("Optional array of world-coordinate shapes: {type:'floor|walls|hollow_box|pillars|fence|pen|doorway|window|gable_roof|pyramid_roof|line|box', block, x1, y1, z1, x2, y2, z2}"),
                         "fly", prop("boolean", "Optional: true to fly around the build, false to build from the ground"),
                         "tempo", prop("string", "'slow' (1-by-1 by hand), 'normal', 'fast', 'burst' (rapid chunks), or 'auto' (energy-scaled)")), List.of()));
-        arr.add(fn("mc_mine_area", "Mine/clear a 3D box volume [x1,y1,z1]..[x2,y2,z2] at infinite reach in energy-scaled chunks (slow block-by-block or rapid multi-block sweeps, flying or grounded).",
+        arr.add(fn("mc_mine_area", "Mine/clear a 3D box volume [x1,y1,z1]..[x2,y2,z2] at infinite reach (protected by terrain/crater guardrails; to remove a building cleanly without digging into the earth, prefer `mc_remove_structure` or set `structures_only=true`).",
                 Map.of("x1", prop("integer", "Start X"), "y1", prop("integer", "Start Y"), "z1", prop("integer", "Start Z"),
                         "x2", prop("integer", "End X"), "y2", prop("integer", "End Y"), "z2", prop("integer", "End Z"),
-                        "block", prop("string", "Optional block ID filter (blank to clear all breakable blocks in volume)"),
+                        "block", prop("string", "Optional block ID filter"),
+                        "structures_only", prop("boolean", "True to break ONLY man-made structure blocks and leave natural grass/dirt/stone intact"),
+                        "include_terrain", prop("boolean", "True only when intentionally excavating natural earth/stone"),
+                        "confirm_large", prop("boolean", "Required true only for explicitly requested >12,000-block excavations"),
                         "fly", prop("boolean", "Optional: true to fly while clearing"),
                         "tempo", prop("string", "'slow', 'normal', 'fast', 'burst', or 'auto'")), List.of("x1", "y1", "z1", "x2", "y2", "z2")));
         arr.add(fn("mc_preview_build", "Design and VISUALLY PREVIEW a 3D structure BEFORE placing blocks! Automatically rotates & connects stairs (aligned to roof slopes + corner miters, shown as > < v ^ + in Top-Down/Floorplans), log axes, fences/gates/panes/walls, and 2-block doors, and renders Elevations, Floorplans, Isometric PNG, particle hologram, and architectural critique.",
@@ -155,8 +169,9 @@ public final class AgentToolkit {
                 Map.of("item", prop("string", "Item ID or substring"), "count", prop("integer", "Count to drop (default 1)")), List.of("item")));
         arr.add(fn("mc_chat", "Speak a message directly into the Minecraft in-game chat anytime (including mid-turn updates or follow-ups).",
                 Map.of("message", prop("string", "Plain natural chat message to send in-game")), List.of("message")));
-        arr.add(fn("mc_run_command", "Execute any Minecraft server/operator command (level 4 op) and read back its exact output (e.g. 'time query daytime', 'locate structure village', 'give @s oak_fence 64', 'summon sheep', 'weather clear', 'tp ...').",
-                Map.of("command", prop("string", "Minecraft command (with or without leading slash)")), List.of("command")));
+        arr.add(fn("mc_run_command", "Execute any Minecraft server/operator command (level 4 op) and read back its exact output (e.g. 'time query daytime', 'locate structure village', 'give @s oak_fence 64', 'summon sheep', 'weather clear', 'tp ...'). Massive >12,000-block `/fill` commands are guarded unless `confirm_large=true` — use `mc_remove_structure` to remove buildings cleanly!",
+                Map.of("command", prop("string", "Minecraft command (with or without leading slash)"),
+                        "confirm_large", prop("boolean", "Set true only if the user explicitly asked for a massive >12,000-block /fill")), List.of("command")));
         arr.add(fn("mc_tic", "Express an embodied physical tic / gesture through your Minecraft body (`curious_glance`, `happy_bounce`, `crouch_tap`, `nod`, `shake_head`, `fidget_hands`, `pace_ponder`, `sky_gaze`, `shoulder_check`, `spin`, `stretch`).",
                 Map.of("tic", prop("string", "Physical tic name"), "target", prop("string", "Optional player name to face while gesturing")), List.of("tic")));
 
@@ -237,6 +252,7 @@ public final class AgentToolkit {
         sb.append("- You have NO per-turn tool-call allowance cap, AND you choose your own physical pace & movement freedom based on your energy:\n");
         sb.append("  * Fly freely in 3D space (`mc_fly(enabled=true)` or `fly=true`) and sweep large chunks of 10–99+ blocks rapidly (`tempo='fast'` or `'burst'`) when you feel energetic, OR stay grounded on foot (`fly=false, tempo='slow'`) and place/mine blocks slowly one by one by hand whenever you want.\n");
         sb.append("  * Before building any structure (house, cabin, tower, bridge, monument), ALWAYS visualize it first with `mc_preview_build(...)` to inspect its Front/Side/Top views, floorplan slices, doorway/headroom check, and foundation fit — refine it if anything looks off, then build it cleanly with `mc_build_blueprint(...)`!\n");
+        sb.append("  * **Spatial Vision & Safe Demolition:** NEVER guess building coordinates or run blind `/fill ... air` commands! Use `mc_observe` (2D radar map + compass + detected structure bounding boxes + player gaze target) and `mc_inspect_area` (3D cross-section of live world blocks) to SEE exact directions and coordinates, and ALWAYS use `mc_remove_structure` when asked to remove/demolish a building so 100% of the structure is removed and ZERO natural terrain craters are dug.\n");
         sb.append("- Use `send_followup(message)` or `mc_chat(message)` anytime to send intermediate messages in chat while continuing to work.\n");
         if (config.jvmContainerAccess) {
             sb.append("- You have direct access to the entire Minecraft Java 21 container via `jvm_inspect_container`, `jvm_inspect_class`, `jvm_access_member`, and `jvm_eval_java`.\n");
@@ -286,7 +302,26 @@ public final class AgentToolkit {
         try {
             return switch (name) {
                 case "mc_observe" -> new ToolResult(true, requirePlayerOnServer(p ->
-                        p.getController().observeSurroundings(optInt(a, "radius", 14))));
+                        p.getController().observeSurroundings(optInt(a, "radius", 16))));
+                case "mc_inspect_area", "mc_scan", "mc_inspect_structure", "inspect_area", "scan_area" -> new ToolResult(true, requirePlayerOnServer(p -> {
+                    Integer xOpt = a.has("x") && !a.get("x").isJsonNull() ? optInt(a, "x", p.getBlockX()) : null;
+                    Integer yOpt = a.has("y") && !a.get("y").isJsonNull() ? optInt(a, "y", p.getBlockY()) : null;
+                    Integer zOpt = a.has("z") && !a.get("z").isJsonNull() ? optInt(a, "z", p.getBlockZ()) : null;
+                    String dirOpt = optStr(a, "direction", optStr(a, "target", ""));
+                    int dist = optInt(a, "distance", 8);
+                    int rad = optInt(a, "radius", 6);
+                    return p.getController().inspectArea(xOpt, yOpt, zOpt, dirOpt, dist, rad);
+                }));
+                case "mc_remove_structure", "mc_demolish", "remove_structure", "remove_building", "clear_structure" -> new ToolResult(true, awaitPhysicalPlayerTask(p -> {
+                    syncControllerEnergyFromLocalStore(p);
+                    Integer xOpt = a.has("x") && !a.get("x").isJsonNull() ? optInt(a, "x", p.getBlockX()) : null;
+                    Integer yOpt = a.has("y") && !a.get("y").isJsonNull() ? optInt(a, "y", p.getBlockY()) : null;
+                    Integer zOpt = a.has("z") && !a.get("z").isJsonNull() ? optInt(a, "z", p.getBlockZ()) : null;
+                    boolean previewOnly = optBool(a, "preview_only", false);
+                    Boolean flyOpt = a.has("fly") && !a.get("fly").isJsonNull() ? optBool(a, "fly", false) : null;
+                    String tempoOpt = optStr(a, "tempo", "");
+                    return p.getController().enqueueRemoveStructure(xOpt, yOpt, zOpt, previewOnly, flyOpt, tempoOpt);
+                }, 75));
                 case "mc_move_to" -> new ToolResult(true, awaitPhysicalPlayerTask(p -> {
                     syncControllerEnergyFromLocalStore(p);
                     double x = optDouble(a, "x", p.getX());
@@ -382,9 +417,12 @@ public final class AgentToolkit {
                             optInt(a, "z2", p.getBlockZ() + 1),
                             optStr(a, "block", ""),
                             flyOpt,
-                            tempoOpt
+                            tempoOpt,
+                            optBool(a, "structures_only", false),
+                            optBool(a, "include_terrain", false),
+                            optBool(a, "confirm_large", false)
                     );
-                }, 60));
+                }, 75));
                 case "mc_preview_build", "mc_design_blueprint", "preview_build" -> {
                     MinecraftServer srv = serverSupplier.get();
                     if (srv == null) {
@@ -463,10 +501,27 @@ public final class AgentToolkit {
                 case "mc_run_command", "mc_command", "minecraft_command", "run_mc_command", "slash_command" -> {
                     String rawCmd = optStr(a, "command", optStr(a, "cmd", "")).trim();
                     if (rawCmd.isEmpty()) yield new ToolResult(false, "Empty command.");
+                    boolean confirmLarge = optBool(a, "confirm_large", false);
                     String out = callOnServerThread(() -> {
                         MinecraftServer srv = serverSupplier.get();
                         if (srv == null) return "Server not running.";
                         AtmospherePlayerEntity bot = playerSupplier.get();
+                        CommandSourceStack baseSrc = (bot != null && !bot.isRemoved())
+                                ? bot.createCommandSourceStack()
+                                : srv.createCommandSourceStack();
+
+                        List<String> subCmds = new ArrayList<>();
+                        for (String ln : rawCmd.split("\\r?\\n")) {
+                            String c = ln.trim().replaceFirst("^/+", "").trim();
+                            if (!c.isEmpty()) {
+                                String guard = WorldObservationHarness.checkFillCommandGuardrail(c, baseSrc.getPosition(), confirmLarge);
+                                if (guard != null) {
+                                    return guard;
+                                }
+                                subCmds.add(c);
+                            }
+                        }
+
                         List<String> lines = new ArrayList<>();
                         CommandSource captureSource = new CommandSource() {
                             @Override
@@ -496,19 +551,11 @@ public final class AgentToolkit {
                             lastOk[0] = success;
                             lastResult[0] = result;
                         };
-                        CommandSourceStack baseSrc = (bot != null && !bot.isRemoved())
-                                ? bot.createCommandSourceStack()
-                                : srv.createCommandSourceStack();
                         CommandSourceStack src = baseSrc
                                 .withSource(captureSource)
                                 .withPermission(4)
                                 .withCallback(cb);
 
-                        List<String> subCmds = new ArrayList<>();
-                        for (String ln : rawCmd.split("\\r?\\n")) {
-                            String c = ln.trim().replaceFirst("^/+", "").trim();
-                            if (!c.isEmpty()) subCmds.add(c);
-                        }
                         for (String c : subCmds) {
                             srv.getCommands().performPrefixedCommand(src, c);
                         }
