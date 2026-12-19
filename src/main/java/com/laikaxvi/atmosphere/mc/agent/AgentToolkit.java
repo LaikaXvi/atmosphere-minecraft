@@ -130,14 +130,20 @@ public final class AgentToolkit {
                         "fly", prop("boolean", "Optional: true to fly around the build, false to build from the ground"),
                         "tempo", prop("string", "'slow' (1-by-1 by hand), 'normal', 'fast', 'burst' (rapid chunks), or 'auto' (energy-scaled)")), List.of()));
         arr.add(fn("mc_mine_area", "Mine/clear a 3D box volume [x1,y1,z1]..[x2,y2,z2] at infinite reach (protected by terrain/crater guardrails; to remove a building cleanly without digging into the earth, prefer `mc_remove_structure` or set `structures_only=true`).",
-                Map.of("x1", prop("integer", "Start X"), "y1", prop("integer", "Start Y"), "z1", prop("integer", "Start Z"),
-                        "x2", prop("integer", "End X"), "y2", prop("integer", "End Y"), "z2", prop("integer", "End Z"),
-                        "block", prop("string", "Optional block ID filter"),
-                        "structures_only", prop("boolean", "True to break ONLY man-made structure blocks and leave natural grass/dirt/stone intact"),
-                        "include_terrain", prop("boolean", "True only when intentionally excavating natural earth/stone"),
-                        "confirm_large", prop("boolean", "Required true only for explicitly requested >12,000-block excavations"),
-                        "fly", prop("boolean", "Optional: true to fly while clearing"),
-                        "tempo", prop("string", "'slow', 'normal', 'fast', 'burst', or 'auto'")), List.of("x1", "y1", "z1", "x2", "y2", "z2")));
+                Map.ofEntries(
+                        Map.entry("x1", prop("integer", "Start X")),
+                        Map.entry("y1", prop("integer", "Start Y")),
+                        Map.entry("z1", prop("integer", "Start Z")),
+                        Map.entry("x2", prop("integer", "End X")),
+                        Map.entry("y2", prop("integer", "End Y")),
+                        Map.entry("z2", prop("integer", "End Z")),
+                        Map.entry("block", prop("string", "Optional block ID filter")),
+                        Map.entry("structures_only", prop("boolean", "True to break ONLY man-made structure blocks and leave natural grass/dirt/stone intact")),
+                        Map.entry("include_terrain", prop("boolean", "True only when intentionally excavating natural earth/stone")),
+                        Map.entry("confirm_large", prop("boolean", "Required true only for explicitly requested >12,000-block excavations")),
+                        Map.entry("fly", prop("boolean", "Optional: true to fly while clearing")),
+                        Map.entry("tempo", prop("string", "'slow', 'normal', 'fast', 'burst', or 'auto'"))
+                ), List.of("x1", "y1", "z1", "x2", "y2", "z2")));
         arr.add(fn("mc_preview_build", "Design and VISUALLY PREVIEW a 3D structure BEFORE placing blocks! Automatically rotates & connects stairs (aligned to roof slopes + corner miters, shown as > < v ^ + in Top-Down/Floorplans), log axes, fences/gates/panes/walls, and 2-block doors, and renders Elevations, Floorplans, Isometric PNG, particle hologram, and architectural critique.",
                 Map.of("name", prop("string", "Blueprint name, e.g. 'oak_cabin' or 'sheep_farm'"),
                         "origin_x", prop("integer", "Optional world X origin (defaults to 3m ahead of you)"),
