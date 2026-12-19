@@ -33,9 +33,12 @@ import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -48,6 +51,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ThreadLocalRandom;
@@ -203,7 +207,7 @@ public final class PlayerActionController {
                     Math.max(6, (int) Math.round(12.0 - 4.0 * e)),
                     0.14 + 0.05 * e,
                     0.28 + 0.14 * e,
-                    4.6
+                    Double.POSITIVE_INFINITY
             );
             case "normal", "steady" -> new TempoProfile(
                     "normal",
@@ -211,7 +215,7 @@ public final class PlayerActionController {
                     Math.max(2, (int) Math.round(5.0 - 2.0 * e)),
                     0.19 + 0.09 * e,
                     0.42 + 0.25 * e,
-                    isFlyingNow ? 6.8 : 5.0
+                    Double.POSITIVE_INFINITY
             );
             case "fast", "rapid" -> new TempoProfile(
                     "fast",
@@ -219,7 +223,7 @@ public final class PlayerActionController {
                     e >= 0.45 ? 1 : 2,
                     0.24 + 0.14 * e,
                     0.55 + 0.38 * e,
-                    isFlyingNow ? 8.5 : 6.2
+                    Double.POSITIVE_INFINITY
             );
             case "burst", "blitz", "max" -> new TempoProfile(
                     "burst",
@@ -227,7 +231,7 @@ public final class PlayerActionController {
                     e >= 0.35 ? 1 : 2,
                     0.26 + 0.16 * e,
                     0.60 + 0.45 * e,
-                    isFlyingNow ? 10.0 : 7.0
+                    Double.POSITIVE_INFINITY
             );
             default -> {
                 // "auto": adapts organically to his live energy + whether he's doing a big multi-block build!
@@ -249,7 +253,7 @@ public final class PlayerActionController {
                         delay,
                         0.16 + 0.14 * e,
                         0.36 + 0.48 * e,
-                        isFlyingNow ? 8.2 : 5.2
+                        Double.POSITIVE_INFINITY
                 );
             }
         };
@@ -1037,11 +1041,11 @@ public final class PlayerActionController {
             fut.complete("Provide either block='oak_log' or explicit x, y, z coordinates for mc_mine_block.");
             return fut;
         }
-        int targetCount = Math.max(1, Math.min(12, count));
+        int targetCount = Math.max(1, Math.min(64, count));
         self.server.execute(() -> {
-            List<BlockPos> targets = findNearestMatchingBlocks(q, 16, targetCount);
+            List<BlockPos> targets = findNearestMatchingBlocks(q, 48, targetCount);
             if (targets.isEmpty()) {
-                fut.complete("No blocks matching '" + q + "' found within 16 blocks of " + self.blockPosition().toShortString() + ".");
+                fut.complete("No blocks matching '" + q + "' found within 48 blocks of " + self.blockPosition().toShortString() + ".");
                 return;
             }
             enqueueMinePosList(targets, q).whenComplete((res, err) -> {
@@ -1133,28 +1137,15 @@ public final class PlayerActionController {
                     }
 
                     Vec3 center = Vec3.atCenterOf(pos);
-                    double dist = Math.sqrt(self.getEyePosition().distanceToSqr(center));
-                    // 1. Walk smoothly into human survival reach (<= 4.4m) first
-                    if (dist > 4.45) {
-                        walkTicks++;
-                        if (walkTicks > 150) {
-                            // Skip unreachable block after 7.5s of walking
-                            idx++;
-                            resetBlockState();
-                            continue;
-                        }
-                        stepToward(new Vec3(center.x, pos.getY(), center.z), dist > 6.5);
-                        return false;
-                    }
                     self.setSprinting(false);
 
-                    // 2. Equip best tool & turn head smoothly to aim at the block before swinging
+                    // Infinite reach: equip best tool & aim gaze directly at the block at any loaded distance!
                     if (!toolSelectedForCurrent) {
                         selectBestToolFor(state);
                         toolSelectedForCurrent = true;
                     }
-                    aimGazeAt(center.x, center.y, center.z, 22.0F);
-                    if (breakProgress == 0.0F && !isAimAligned(16.0F)) {
+                    aimGazeAt(center.x, center.y, center.z, 24.0F);
+                    if (breakProgress == 0.0F && !isAimAligned(18.0F) && walkTicks++ < 6) {
                         return false;
                     }
 
@@ -1235,6 +1226,9 @@ public final class PlayerActionController {
     private void collectNearbyDrops(BlockPos around, double radius) {
         List<ItemEntity> drops = self.serverLevel().getEntitiesOfClass(ItemEntity.class, new AABB(around).inflate(radius));
         for (ItemEntity drop : drops) {
+            if (self.distanceToSqr(drop) > 2.0) {
+                drop.setPos(self.getX(), self.getY() + 0.4, self.getZ());
+            }
             drop.setNoPickUpDelay();
             drop.playerTouch(self);
         }
@@ -1269,30 +1263,22 @@ public final class PlayerActionController {
                                 + blockShortId(level, targetPos) + ".");
                         return true;
                     }
-                    if (!equipItemInMainHand(blockOrItemId, true)) {
-                        fut.complete("No placeable block matching '" + blockOrItemId + "' found in inventory.");
+                    Block targetBlock = resolveBlockById(blockOrItemId);
+                    if (targetBlock == null || targetBlock == Blocks.AIR) {
+                        fut.complete("Unknown block '" + blockOrItemId + "'.");
                         return true;
                     }
-                    ItemStack held = self.getMainHandItem();
-                    if (!(held.getItem() instanceof BlockItem blockItem)) {
-                        fut.complete("Held item " + describeStack(held) + " is not a placeable block.");
+                    boolean creative = self.getAbilities().instabuild || self.gameMode.getGameModeForPlayer().isCreative();
+                    if (!creative && !equipItemInMainHand(inventoryItemForBlockSpec(blockOrItemId), true)) {
+                        fut.complete("No placeable block matching '" + BuildBlueprintVisualizer.baseBlockId(blockOrItemId) + "' found in inventory.");
                         return true;
-                    }
-
-                    // Walk into human placement reach (<= 4.5m) if far away
-                    double dist = Math.sqrt(self.getEyePosition().distanceToSqr(Vec3.atCenterOf(targetPos)));
-                    if (dist > 4.55) {
-                        if (phaseTicks > 140) {
-                            fut.complete(String.format(Locale.US, "Could not get within reach of [%d, %d, %d] (%.1fm away).", x, y, z, dist));
-                            return true;
-                        }
-                        stepToward(new Vec3(x + 0.5, y, z + 0.5), dist > 6.5);
-                        return false;
+                    } else if (creative) {
+                        equipItemInMainHand(inventoryItemForBlockSpec(blockOrItemId), true);
                     }
                     self.setSprinting(false);
 
-                    // Check if placing a solid block here would intersect our own body or trap our head!
-                    boolean solidBlock = !blockItem.getBlock().defaultBlockState().getCollisionShape(level, targetPos).isEmpty();
+                    // Infinite reach placement with full self-hitbox & anti-crawl protection when near his own body!
+                    boolean solidBlock = !targetBlock.defaultBlockState().getCollisionShape(level, targetPos).isEmpty();
                     AABB blockBox = new AABB(targetPos);
                     BlockPos myFeet = self.blockPosition();
 
@@ -1389,32 +1375,32 @@ public final class PlayerActionController {
             }
 
             private String performVerifiedPlacement(ServerLevel level, BlockPos pos) {
-                ItemStack held = self.getMainHandItem();
-                if (!(held.getItem() instanceof BlockItem blockItem)) {
-                    return "Held item is no longer a placeable block.";
+                Block block = resolveBlockById(blockOrItemId);
+                if (block == null || block == Blocks.AIR) {
+                    return "Unknown block '" + blockOrItemId + "'.";
                 }
-                Block block = blockItem.getBlock();
                 boolean solid = !block.defaultBlockState().getCollisionShape(level, pos).isEmpty();
                 if (solid && self.getBoundingBox().deflate(0.03).intersects(new AABB(pos))) {
                     return "Aborted placement at [" + pos.toShortString() + "] because your body is still inside that block space.";
                 }
-                self.swing(InteractionHand.MAIN_HAND, true);
-                BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false);
-                InteractionResult res = self.gameMode.useItemOn(self, level, held, InteractionHand.MAIN_HAND, hit);
-                if (!res.consumesAction() && level.getBlockState(pos).canBeReplaced()) {
-                    BlockState placedState = block.defaultBlockState();
-                    level.setBlock(pos, placedState, 3);
-                    SoundType st = placedState.getSoundType();
-                    level.playSound(null, pos, st.getPlaceSound(), SoundSource.BLOCKS,
-                            (st.getVolume() + 1.0F) / 2.0F, st.getPitch() * 0.8F);
-                    if (!self.getAbilities().instabuild) {
-                        held.shrink(1);
+                boolean creative = self.getAbilities().instabuild || self.gameMode.getGameModeForPlayer().isCreative();
+                if (!creative) {
+                    if (!equipItemInMainHand(inventoryItemForBlockSpec(blockOrItemId), true)) {
+                        return "No placeable block matching '" + BuildBlueprintVisualizer.baseBlockId(blockOrItemId) + "' in inventory.";
                     }
-                    return "Placed " + BuiltInRegistries.BLOCK.getKey(block) + " at [" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + "].";
                 }
-                return res.consumesAction()
-                        ? "Placed " + BuiltInRegistries.BLOCK.getKey(block) + " at [" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + "]."
-                        : "Could not place block at [" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + "] (obstructed).";
+                if (!level.getBlockState(pos).canBeReplaced()) {
+                    return "Could not place block at [" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + "] (already occupied).";
+                }
+                self.swing(InteractionHand.MAIN_HAND, true);
+                BlockState placedState = placeBlockSpecWithContinuity(level, pos, block, blockOrItemId);
+                SoundType st = placedState.getSoundType();
+                level.playSound(null, pos, st.getPlaceSound(), SoundSource.BLOCKS,
+                        (st.getVolume() + 1.0F) / 2.0F, st.getPitch() * 0.8F);
+                if (!creative) {
+                    self.getMainHandItem().shrink(1);
+                }
+                return "Placed " + BuiltInRegistries.BLOCK.getKey(placedState.getBlock()) + " at [" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + "].";
             }
 
             private BlockPos findSafeSidestepAwayFrom(BlockPos avoidPos) {
@@ -1529,16 +1515,11 @@ public final class PlayerActionController {
             public boolean tick() {
                 if (!searchedTable) {
                     searchedTable = true;
-                    tablePos = findNearestBlock(Blocks.CRAFTING_TABLE, 8);
+                    tablePos = findNearestBlock(Blocks.CRAFTING_TABLE, 64);
                 }
                 ticks++;
                 if (tablePos != null) {
                     Vec3 tc = Vec3.atCenterOf(tablePos);
-                    double d = Math.sqrt(self.getEyePosition().distanceToSqr(tc));
-                    if (d > 4.2 && ticks < 80) {
-                        stepToward(new Vec3(tc.x, tablePos.getY(), tc.z), false);
-                        return false;
-                    }
                     self.setSprinting(false);
                     aimGazeAt(tc.x, tc.y, tc.z, 20.0F);
                 }
@@ -1582,7 +1563,7 @@ public final class PlayerActionController {
                 if (ticks == 0) {
                     target = resolveAttackTarget(level, entityId, targetQuery);
                     if (target == null) {
-                        fut.complete("No matching target entity within 14 blocks.");
+                        fut.complete("No matching target entity within 64 blocks.");
                         return true;
                     }
                     if (!equipItemInMainHand("_sword", false)) {
@@ -1595,19 +1576,9 @@ public final class PlayerActionController {
                     fut.complete("Target defeated!");
                     return true;
                 }
-                aimGazeAt(target.getX(), target.getEyeY(), target.getZ(), 24.0F);
-                double dist = self.distanceTo(target);
-                if (dist > 3.35) {
-                    if (ticks > 100) {
-                        self.setSprinting(false);
-                        fut.complete(String.format(Locale.US, "Chased %s (still %.1fm away).", target.getName().getString(), dist));
-                        return true;
-                    }
-                    stepToward(target.position(), true);
-                    return false;
-                }
+                aimGazeAt(target.getX(), target.getEyeY(), target.getZ(), 26.0F);
                 self.setSprinting(false);
-                if (self.getAttackStrengthScale(0.5F) >= 0.88F || ticks % 12 == 0) {
+                if (self.getAttackStrengthScale(0.5F) >= 0.88F || ticks % 10 == 0) {
                     self.attack(target);
                     self.swing(InteractionHand.MAIN_HAND, true);
                     swings++;
@@ -1642,28 +1613,15 @@ public final class PlayerActionController {
         CompletableFuture<String> fut = new CompletableFuture<>();
         taskQueue.addLast(new EmbodiedTask() {
             private final BlockPos pos = new BlockPos(x, y, z);
-            private int ticks = 0;
-            private boolean inReach = false;
             private int aimTicks = 0;
 
             @Override
             public boolean tick() {
-                ticks++;
                 Vec3 center = Vec3.atCenterOf(pos);
-                double dist = Math.sqrt(self.getEyePosition().distanceToSqr(center));
-                if (!inReach && dist > 4.45) {
-                    if (ticks > 120) {
-                        fut.complete("Could not reach block at [" + x + ", " + y + ", " + z + "].");
-                        return true;
-                    }
-                    stepToward(new Vec3(center.x, pos.getY(), center.z), dist > 6.5);
-                    return false;
-                }
-                inReach = true;
                 self.setSprinting(false);
-                aimGazeAt(center.x, center.y, center.z, 20.0F);
+                aimGazeAt(center.x, center.y, center.z, 22.0F);
                 aimTicks++;
-                if (aimTicks < 4 && !isAimAligned(12.0F)) return false;
+                if (aimTicks < 3 && !isAimAligned(14.0F)) return false;
                 fut.complete(interactBlockImmediate(x, y, z));
                 return true;
             }
@@ -1689,7 +1647,7 @@ public final class PlayerActionController {
         Entity target = entityId > 0 ? level.getEntity(entityId) : null;
         if (target != null && target.isAlive()) return target;
         String q = targetQuery == null ? "" : targetQuery.trim().toLowerCase(Locale.ROOT);
-        List<Entity> candidates = level.getEntities(self, self.getBoundingBox().inflate(14.0),
+        List<Entity> candidates = level.getEntities(self, self.getBoundingBox().inflate(64.0),
                 e -> e instanceof LivingEntity && e.isAlive());
         candidates.sort(Comparator.comparingDouble(self::distanceToSqr));
         for (Entity c : candidates) {
@@ -1795,7 +1753,7 @@ public final class PlayerActionController {
         }
         Item wanted = BuiltInRegistries.ITEM.get(rl);
         ServerLevel level = self.serverLevel();
-        boolean hasNearbyCraftingTable = findNearestBlock(Blocks.CRAFTING_TABLE, 5) != null;
+        boolean hasNearbyCraftingTable = findNearestBlock(Blocks.CRAFTING_TABLE, 64) != null;
 
         List<RecipeHolder<CraftingRecipe>> recipes = level.getServer().getRecipeManager().getAllRecipesFor(RecipeType.CRAFTING);
         for (RecipeHolder<CraftingRecipe> holder : recipes) {
@@ -1900,9 +1858,6 @@ public final class PlayerActionController {
     public String containerTransfer(int x, int y, int z, String action, String itemQuery, int count) {
         ServerLevel level = self.serverLevel();
         BlockPos pos = new BlockPos(x, y, z);
-        if (Math.sqrt(self.distanceToSqr(x + 0.5, y + 0.5, z + 0.5)) > 6.0) {
-            return "Container at [" + x + ", " + y + ", " + z + "] is > 6m away — move closer first.";
-        }
         BlockEntity be = level.getBlockEntity(pos);
         if (!(be instanceof Container container)) {
             return "No container block entity at [" + x + ", " + y + ", " + z + "].";
@@ -2032,7 +1987,7 @@ public final class PlayerActionController {
                 while (cursor < placements.size()) {
                     var wp = placements.get(cursor);
                     BlockPos pos = new BlockPos(wp.x(), wp.y(), wp.z());
-                    if (blockShortId(level, pos).equals(wp.blockId())) {
+                    if (matchesExistingBlockSpec(level, pos, wp.blockId())) {
                         cursor++;
                     } else {
                         break;
@@ -2043,7 +1998,7 @@ public final class PlayerActionController {
                     return true;
                 }
 
-                // Compute vantage point for the upcoming chunk
+                // Compute chunk centroid for smooth gaze tracking (infinite reach — no forced walking timeout!)
                 int chunkEnd = Math.min(placements.size(), cursor + tp.blocksPerBeat());
                 double cx = 0, cy = 0, cz = 0;
                 int n = chunkEnd - cursor;
@@ -2055,17 +2010,6 @@ public final class PlayerActionController {
                 }
                 cx /= n; cy /= n; cz /= n;
 
-                Vec3 chunkCenter = new Vec3(cx, cy, cz);
-                double dist = Math.sqrt(self.getEyePosition().distanceToSqr(chunkCenter));
-                if (dist > tp.reachMeters() && approachTicks < 120) {
-                    approachTicks++;
-                    Vec3 vantage = flyingEnabled
-                            ? new Vec3(cx - 2.2, cy + 2.4, cz - 2.2)
-                            : new Vec3(cx, placements.get(cursor).y(), cz);
-                    stepToward(vantage, true);
-                    return false;
-                }
-                approachTicks = 0;
                 self.setSprinting(false);
                 aimGazeAt(cx, cy, cz, 26.0F);
 
@@ -2076,6 +2020,9 @@ public final class PlayerActionController {
 
                 for (int i = cursor; i < chunkEnd; i++) {
                     var wp = placements.get(i);
+                    if (BuildBlueprintVisualizer.isUpperDoorHalf(wp.blockId())) {
+                        continue;
+                    }
                     BlockPos pos = new BlockPos(wp.x(), wp.y(), wp.z());
                     if (!level.getBlockState(pos).canBeReplaced()) {
                         skippedOccupied++;
@@ -2102,18 +2049,18 @@ public final class PlayerActionController {
                         }
                     }
 
+                    String invItem = inventoryItemForBlockSpec(wp.blockId());
                     if (!creative) {
-                        if (!equipItemInMainHand(wp.blockId(), true)) {
-                            missingMaterials.merge(wp.blockId(), 1, Integer::sum);
+                        if (!equipItemInMainHand(invItem, true)) {
+                            missingMaterials.merge(invItem, 1, Integer::sum);
                             continue;
                         }
                         self.getMainHandItem().shrink(1);
                     } else {
-                        equipItemInMainHand(wp.blockId(), true);
+                        equipItemInMainHand(invItem, true);
                     }
 
-                    BlockState placedState = resolvedBlock.defaultBlockState();
-                    level.setBlock(pos, placedState, 3);
+                    BlockState placedState = placeBlockSpecWithContinuity(level, pos, resolvedBlock, wp.blockId());
                     placedCount++;
                     placedThisBeat++;
                     lastPlacedPos = pos;
@@ -2242,13 +2189,6 @@ public final class PlayerActionController {
                     int end = Math.min(targets.size(), cursor + curTp.blocksPerBeat());
                     BlockPos lead = targets.get(cursor);
                     Vec3 leadVec = Vec3.atCenterOf(lead);
-                    double dist = Math.sqrt(self.getEyePosition().distanceToSqr(leadVec));
-                    if (dist > curTp.reachMeters() && walkTicks < 120) {
-                        walkTicks++;
-                        stepToward(flyingEnabled ? leadVec.add(-2.0, 2.0, -2.0) : new Vec3(leadVec.x, lead.getY(), leadVec.z), true);
-                        return false;
-                    }
-                    walkTicks = 0;
                     self.setSprinting(false);
                     aimGazeAt(leadVec.x, leadVec.y, leadVec.z, 25.0F);
                     selectBestToolFor(level.getBlockState(lead));
@@ -2287,8 +2227,297 @@ public final class PlayerActionController {
         return fut;
     }
 
+    /**
+     * Physical body gesture / motor tic renderer (`mc_tic`), driven by the paired agent's own mind
+     * (`AutonomousMindLoop` / volitional tool calls) so his thoughts, restlessness, excitement, or
+     * pondering express naturally through his Minecraft body suit!
+     */
+    public CompletableFuture<String> enqueuePhysicalTic(String rawTic, String targetOpt) {
+        CompletableFuture<String> fut = new CompletableFuture<>();
+        String tic = (rawTic == null || rawTic.isBlank())
+                ? "curious_glance"
+                : rawTic.trim().toLowerCase(Locale.ROOT).replace('-', '_').replace(' ', '_');
+
+        taskQueue.addLast(new EmbodiedTask() {
+            private int ticks = 0;
+            private final float startYaw = self.getYRot();
+            private final float startPitch = self.getXRot();
+            private final Vec3 homePos = self.position();
+            private Vec3 paceTarget = null;
+            private final int origSlot = self.getInventory().selected;
+
+            @Override
+            public boolean tick() {
+                ticks++;
+                if (ticks == 1 && targetOpt != null && !targetOpt.isBlank()) {
+                    ServerPlayer sp = findOtherPlayer(targetOpt);
+                    if (sp != null) {
+                        aimGazeAt(sp.getX(), sp.getEyeY(), sp.getZ(), 20.0F);
+                    }
+                }
+                return switch (tic) {
+                    case "happy_bounce", "excited_hop", "bounce", "hop" -> {
+                        if ((ticks == 1 || ticks == 11) && self.onGround() && !flyingEnabled) {
+                            self.jumpFromGround();
+                        }
+                        if (ticks == 4 || ticks == 14) {
+                            self.swing(InteractionHand.MAIN_HAND, true);
+                        }
+                        if (ticks >= 20) {
+                            fut.complete("Expressed physical tic: playful happy bounce.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "crouch_tap", "friendly_crouch", "sneak_greet", "greet" -> {
+                        boolean crouch = (ticks >= 2 && ticks <= 6) || (ticks >= 10 && ticks <= 14);
+                        self.setShiftKeyDown(crouch);
+                        if (ticks == 3) self.swing(InteractionHand.MAIN_HAND, true);
+                        if (ticks >= 17) {
+                            self.setShiftKeyDown(false);
+                            fut.complete("Expressed physical tic: friendly double crouch-tap.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "nod", "agree" -> {
+                        desiredPitch = (ticks <= 5) ? 24.0F : (ticks <= 10 ? -8.0F : (ticks <= 15 ? 20.0F : startPitch));
+                        gazeSpeedDegPerTick = 16.0F;
+                        hasGazeTarget = true;
+                        if (ticks >= 19) {
+                            fut.complete("Expressed physical tic: nodded head.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "shake_head", "head_shake" -> {
+                        desiredYaw = Mth.wrapDegrees(startYaw + (ticks <= 5 ? -28.0F : (ticks <= 11 ? 28.0F : (ticks <= 16 ? -18.0F : 0.0F))));
+                        gazeSpeedDegPerTick = 18.0F;
+                        hasGazeTarget = true;
+                        if (ticks >= 20) {
+                            fut.complete("Expressed physical tic: shook head.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "fidget_hands", "inspect_item", "fidget" -> {
+                        Inventory inv = self.getInventory();
+                        if (ticks == 1 || ticks == 9) {
+                            for (int off = 1; off <= 9; off++) {
+                                int cand = (inv.selected + off) % 9;
+                                if (!inv.items.get(cand).isEmpty()) {
+                                    inv.selected = cand;
+                                    break;
+                                }
+                            }
+                            desiredPitch = 28.0F;
+                            gazeSpeedDegPerTick = 12.0F;
+                            hasGazeTarget = true;
+                        }
+                        if (ticks == 13) {
+                            self.swing(InteractionHand.MAIN_HAND, true);
+                        }
+                        if (ticks >= 20) {
+                            desiredPitch = Mth.clamp(startPitch, -20.0F, 20.0F);
+                            fut.complete("Expressed physical tic: fidgeted with held item (" + describeStack(self.getMainHandItem()) + ").");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "pace_ponder", "pace", "ponder" -> {
+                        if (ticks == 1) {
+                            BlockPos safe = findSafePaceStep(self.blockPosition());
+                            if (safe != null) {
+                                paceTarget = new Vec3(safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5);
+                            }
+                        }
+                        if (paceTarget != null && ticks <= 14) {
+                            stepToward(paceTarget, false);
+                            desiredPitch = 16.0F;
+                        } else if (ticks <= 22) {
+                            self.setSprinting(false);
+                            desiredPitch = 20.0F;
+                            hasGazeTarget = true;
+                        } else if (paceTarget != null && ticks <= 34) {
+                            stepToward(homePos, false);
+                        }
+                        if (ticks >= 35) {
+                            self.setSprinting(false);
+                            fut.complete("Expressed physical tic: paced thoughtfully.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "sky_gaze", "stargaze", "look_up" -> {
+                        desiredPitch = -58.0F;
+                        desiredYaw = Mth.wrapDegrees(startYaw + 12.0F);
+                        gazeSpeedDegPerTick = 9.0F;
+                        hasGazeTarget = true;
+                        if (ticks >= 24) {
+                            desiredPitch = Mth.clamp(startPitch, -15.0F, 15.0F);
+                            fut.complete("Expressed physical tic: gazed up at the sky.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "shoulder_check", "check_six" -> {
+                        desiredYaw = Mth.wrapDegrees(startYaw + (ticks <= 12 ? 148.0F : 0.0F));
+                        gazeSpeedDegPerTick = 24.0F;
+                        hasGazeTarget = true;
+                        if (ticks >= 22) {
+                            fut.complete("Expressed physical tic: glanced over shoulder.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "spin", "twirl" -> {
+                        desiredYaw = Mth.wrapDegrees(startYaw + ticks * 22.5F);
+                        gazeSpeedDegPerTick = 28.0F;
+                        hasGazeTarget = true;
+                        if (ticks == 16 && self.onGround() && !flyingEnabled) {
+                            self.jumpFromGround();
+                            self.swing(InteractionHand.MAIN_HAND, true);
+                        }
+                        if (ticks >= 18) {
+                            fut.complete("Expressed physical tic: spun 360 degrees.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "stretch" -> {
+                        self.setShiftKeyDown(ticks <= 6);
+                        desiredPitch = ticks <= 6 ? 18.0F : -48.0F;
+                        gazeSpeedDegPerTick = 12.0F;
+                        hasGazeTarget = true;
+                        if (ticks == 10) {
+                            self.swing(InteractionHand.MAIN_HAND, true);
+                            self.swing(InteractionHand.OFF_HAND, true);
+                        }
+                        if (ticks >= 20) {
+                            self.setShiftKeyDown(false);
+                            desiredPitch = 0.0F;
+                            fut.complete("Expressed physical tic: stretched arms and back.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    default -> {
+                        // curious_glance / look_around
+                        desiredYaw = Mth.wrapDegrees(startYaw + (ticks <= 8 ? -38.0F : (ticks <= 17 ? 42.0F : 6.0F)));
+                        desiredPitch = (ticks <= 8) ? -8.0F : (ticks <= 17 ? 6.0F : 0.0F);
+                        gazeSpeedDegPerTick = 13.0F;
+                        hasGazeTarget = true;
+                        if (ticks >= 22) {
+                            fut.complete("Expressed physical tic: curious glance around surroundings.");
+                            yield true;
+                        }
+                        yield false;
+                    }
+                };
+            }
+
+            private BlockPos findSafePaceStep(BlockPos origin) {
+                Direction[] dirs = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
+                int start = ThreadLocalRandom.current().nextInt(dirs.length);
+                for (int i = 0; i < dirs.length; i++) {
+                    BlockPos step1 = origin.relative(dirs[(start + i) % dirs.length]);
+                    BlockPos step2 = step1.relative(dirs[(start + i) % dirs.length]);
+                    if (isPassable(step1) && isPassable(step1.above()) && !isPassable(step1.below())
+                            && isPassable(step2) && isPassable(step2.above()) && !isPassable(step2.below())) {
+                        return step2;
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            public String description() {
+                return "Physical tic (" + tic + ")";
+            }
+
+            @Override
+            public void cancel(String reason) {
+                self.setShiftKeyDown(false);
+                self.getInventory().selected = origSlot;
+                fut.complete(reason);
+            }
+        });
+        return fut;
+    }
+
+    private static String inventoryItemForBlockSpec(String blockSpec) {
+        String base = BuildBlueprintVisualizer.baseBlockId(blockSpec);
+        return switch (base) {
+            case "wall_torch" -> "torch";
+            case "soul_wall_torch" -> "soul_torch";
+            case "redstone_wall_torch" -> "redstone_torch";
+            default -> base;
+        };
+    }
+
+    private static boolean matchesExistingBlockSpec(ServerLevel level, BlockPos pos, String blockSpec) {
+        BlockState existing = level.getBlockState(pos);
+        if (existing.isAir()) return false;
+        String base = BuildBlueprintVisualizer.baseBlockId(blockSpec);
+        String existingPath = BuiltInRegistries.BLOCK.getKey(existing.getBlock()).getPath();
+        if (!existingPath.equals(base)) return false;
+        Map<String, String> props = BuildBlueprintVisualizer.parseStateProps(blockSpec);
+        for (var e : props.entrySet()) {
+            Property<?> p = existing.getBlock().getStateDefinition().getProperty(e.getKey());
+            if (p != null) {
+                String curVal = existing.getValue(p).toString().toLowerCase(Locale.ROOT);
+                if (!curVal.equals(e.getValue())) return false;
+            }
+        }
+        return true;
+    }
+
+    private static BlockState placeBlockSpecWithContinuity(ServerLevel level, BlockPos pos, Block block, String blockSpec) {
+        BlockState state = block.defaultBlockState();
+        Map<String, String> props = BuildBlueprintVisualizer.parseStateProps(blockSpec);
+        for (var entry : props.entrySet()) {
+            Property<?> prop = block.getStateDefinition().getProperty(entry.getKey());
+            if (prop != null) {
+                state = applyPropertyValue(state, prop, entry.getValue());
+            }
+        }
+
+        // Two-block DoorBlock: place LOWER + UPPER halves atomically so 1 door item yields a complete unbroken door!
+        if (block instanceof DoorBlock && state.hasProperty(DoorBlock.HALF)) {
+            BlockState lowerState = state.setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER);
+            BlockState upperState = state.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER);
+            BlockPos upPos = pos.above();
+            level.setBlock(pos, lowerState, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+            if (level.getBlockState(upPos).canBeReplaced() || level.getBlockState(upPos).is(block)) {
+                level.setBlock(upPos, upperState, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+            }
+            level.blockUpdated(pos, block);
+            level.blockUpdated(upPos, block);
+            return lowerState;
+        }
+
+        // Reconcile connection shapes with live world neighbors (fences, panes, walls, stairs, double chests)
+        if (props.isEmpty()) {
+            state = Block.updateFromNeighbourShapes(state, level, pos);
+        }
+        level.setBlock(pos, state, 3);
+        BlockState live = level.getBlockState(pos);
+        BlockState synced = Block.updateFromNeighbourShapes(live, level, pos);
+        if (synced != live) {
+            level.setBlock(pos, synced, 3);
+            live = synced;
+        }
+        live.updateNeighbourShapes(level, pos, 3);
+        return live;
+    }
+
+    private static <T extends Comparable<T>> BlockState applyPropertyValue(BlockState state, Property<T> prop, String rawVal) {
+        Optional<T> parsed = prop.getValue(rawVal);
+        return parsed.map(v -> state.setValue(prop, v)).orElse(state);
+    }
+
     private static Block resolveBlockById(String blockId) {
-        String norm = BuildBlueprintVisualizer.normalizeBlockId(blockId);
+        String norm = BuildBlueprintVisualizer.baseBlockId(blockId);
         ResourceLocation rl = ResourceLocation.tryParse("minecraft:" + norm);
         if (rl != null && BuiltInRegistries.BLOCK.containsKey(rl)) {
             return BuiltInRegistries.BLOCK.get(rl);

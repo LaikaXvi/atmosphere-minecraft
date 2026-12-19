@@ -11,6 +11,8 @@ import com.laikaxvi.atmosphere.mc.core.BuildBlueprintVisualizer;
 import com.laikaxvi.atmosphere.mc.core.ThoughtChainHelper;
 import com.laikaxvi.atmosphere.mc.jvm.JvmContainerBridge;
 import com.laikaxvi.atmosphere.mc.player.AtmospherePlayerEntity;
+import net.minecraft.commands.CommandResultCallback;
+import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
@@ -105,29 +107,31 @@ public final class AgentToolkit {
         arr.add(fn("mc_stop_movement", "Stop walking or following immediately.", Map.of(), List.of()));
         arr.add(fn("mc_look_at", "Turn your head and body to look at world coordinates (x, y, z).",
                 Map.of("x", prop("number", "X"), "y", prop("number", "Y"), "z", prop("number", "Z")), List.of("x", "y", "z")));
-        arr.add(fn("mc_mine_block", "Select the best tool from your inventory, break the block at [x, y, z] (or walk into range if > 6m away), and collect the drops.",
-                Map.of("x", prop("integer", "Block X"), "y", prop("integer", "Block Y"), "z", prop("integer", "Block Z")), List.of("x", "y", "z")));
-        arr.add(fn("mc_place_block", "Equip a matching block from your inventory and place it at [x, y, z].",
-                Map.of("x", prop("integer", "Block X"), "y", prop("integer", "Block Y"), "z", prop("integer", "Block Z"), "block", prop("string", "Block/item ID or substring, e.g. 'oak_planks' or 'crafting_table'")), List.of("x", "y", "z", "block")));
-        arr.add(fn("mc_place_blocks", "Place chunks of up to hundreds of blocks in one call at your chosen style & energy-scaled speed! Fly around and sweep 99+ blocks rapidly (`fly=true, tempo='burst'`), OR stay grounded and place each block slowly one by one by hand (`fly=false, tempo='slow'`).",
+        arr.add(fn("mc_mine_block", "Select the best tool and mine/break blocks at infinite reach (either exact [x, y, z] coordinates or up to `count` blocks matching `block`), automatically drawing drops into your inventory.",
+                Map.of("x", prop("integer", "Optional Block X"), "y", prop("integer", "Optional Block Y"), "z", prop("integer", "Optional Block Z"),
+                        "block", prop("string", "Optional block ID query, e.g. 'oak_log' or 'iron_ore'"),
+                        "count", prop("integer", "How many matching blocks to mine (default 1)")), List.of()));
+        arr.add(fn("mc_place_block", "Place a block at [x, y, z] with infinite reach and automatic neighbor continuity (supports optional state properties like 'oak_stairs[facing=east,half=bottom]' or 'oak_log[axis=x]').",
+                Map.of("x", prop("integer", "Block X"), "y", prop("integer", "Block Y"), "z", prop("integer", "Block Z"), "block", prop("string", "Block/item ID (with optional [prop=val]), e.g. 'oak_planks', 'oak_stairs[facing=east]'")), List.of("x", "y", "z", "block")));
+        arr.add(fn("mc_place_blocks", "Place chunks of up to hundreds of blocks at infinite reach with automatic 3D block rotation & neighbor continuity (stairs align to slopes & miter corners, fences/panes/walls connect, logs align axes, doors place both halves)!",
                 Map.of("blocks", arrayProp("Optional array of {x, y, z, block} world placements"),
-                        "shapes", arrayProp("Optional array of world-coordinate shapes: {type:'floor|walls|hollow_box|pillars|doorway|window|gable_roof|pyramid_roof|line|box', block, x1, y1, z1, x2, y2, z2}"),
+                        "shapes", arrayProp("Optional array of world-coordinate shapes: {type:'floor|walls|hollow_box|pillars|fence|pen|doorway|window|gable_roof|pyramid_roof|line|box', block, x1, y1, z1, x2, y2, z2}"),
                         "fly", prop("boolean", "Optional: true to fly around the build, false to build from the ground"),
                         "tempo", prop("string", "'slow' (1-by-1 by hand), 'normal', 'fast', 'burst' (rapid chunks), or 'auto' (energy-scaled)")), List.of()));
-        arr.add(fn("mc_mine_area", "Mine/clear a 3D box volume [x1,y1,z1]..[x2,y2,z2] in energy-scaled chunks (slow block-by-block or rapid multi-block sweeps, flying or grounded).",
+        arr.add(fn("mc_mine_area", "Mine/clear a 3D box volume [x1,y1,z1]..[x2,y2,z2] at infinite reach in energy-scaled chunks (slow block-by-block or rapid multi-block sweeps, flying or grounded).",
                 Map.of("x1", prop("integer", "Start X"), "y1", prop("integer", "Start Y"), "z1", prop("integer", "Start Z"),
                         "x2", prop("integer", "End X"), "y2", prop("integer", "End Y"), "z2", prop("integer", "End Z"),
                         "block", prop("string", "Optional block ID filter (blank to clear all breakable blocks in volume)"),
                         "fly", prop("boolean", "Optional: true to fly while clearing"),
                         "tempo", prop("string", "'slow', 'normal', 'fast', 'burst', or 'auto'")), List.of("x1", "y1", "z1", "x2", "y2", "z2")));
-        arr.add(fn("mc_preview_build", "Design and VISUALLY PREVIEW a 3D structure BEFORE placing blocks! Renders Front Elevation, Side Elevation, Top Roof View, Horizontal Y-Layer Floorplans, a shaded 3D Isometric PNG, an in-world particle hologram, and a structural/headroom/doorway/foundation critique so you never build blind.",
-                Map.of("name", prop("string", "Blueprint name, e.g. 'oak_cabin' or 'watchtower'"),
+        arr.add(fn("mc_preview_build", "Design and VISUALLY PREVIEW a 3D structure BEFORE placing blocks! Automatically rotates & connects stairs (aligned to roof slopes + corner miters, shown as > < v ^ + in Top-Down/Floorplans), log axes, fences/gates/panes/walls, and 2-block doors, and renders Elevations, Floorplans, Isometric PNG, particle hologram, and architectural critique.",
+                Map.of("name", prop("string", "Blueprint name, e.g. 'oak_cabin' or 'sheep_farm'"),
                         "origin_x", prop("integer", "Optional world X origin (defaults to 3m ahead of you)"),
                         "origin_y", prop("integer", "Optional world Y origin (defaults to ground level)"),
                         "origin_z", prop("integer", "Optional world Z origin"),
                         "legend", prop("object", "Optional symbol map for `layers`, e.g. {'L':'oak_log','W':'oak_planks','G':'glass_pane','D':'oak_door','R':'oak_stairs'}"),
                         "layers", arrayProp("Optional Y-layers bottom-to-top; each layer is an array of top-down strings (`.` = air)"),
-                        "shapes", arrayProp("Optional composable 3D shapes relative to origin: {type:'floor|walls|hollow_box|pillars|doorway|window|gable_roof|pyramid_roof|line|box|clear', block, x1,y1,z1, x2,y2,z2}")),
+                        "shapes", arrayProp("Optional composable 3D shapes relative to origin: {type:'floor|walls|hollow_box|pillars|fence|pen|doorway|window|gable_roof|pyramid_roof|line|box|clear', block, x1,y1,z1, x2,y2,z2}")),
                 List.of("name")));
         arr.add(fn("mc_build_blueprint", "Construct a previewed 3D blueprint (`mc_preview_build`) bottom-up in the world at your chosen flight mode and energy-scaled tempo (`slow` hand-by-hand on ground up to `burst` aerial construction).",
                 Map.of("name", prop("string", "Blueprint name from mc_preview_build"),
@@ -151,8 +155,10 @@ public final class AgentToolkit {
                 Map.of("item", prop("string", "Item ID or substring"), "count", prop("integer", "Count to drop (default 1)")), List.of("item")));
         arr.add(fn("mc_chat", "Speak a message directly into the Minecraft in-game chat anytime (including mid-turn updates or follow-ups).",
                 Map.of("message", prop("string", "Plain natural chat message to send in-game")), List.of("message")));
-        arr.add(fn("mc_run_command", "Execute a Minecraft server command (e.g. 'time query daytime', 'locate structure village', 'tp ...').",
-                Map.of("command", prop("string", "Minecraft command without leading slash")), List.of("command")));
+        arr.add(fn("mc_run_command", "Execute any Minecraft server/operator command (level 4 op) and read back its exact output (e.g. 'time query daytime', 'locate structure village', 'give @s oak_fence 64', 'summon sheep', 'weather clear', 'tp ...').",
+                Map.of("command", prop("string", "Minecraft command (with or without leading slash)")), List.of("command")));
+        arr.add(fn("mc_tic", "Express an embodied physical tic / gesture through your Minecraft body (`curious_glance`, `happy_bounce`, `crouch_tap`, `nod`, `shake_head`, `fidget_hands`, `pace_ponder`, `sky_gaze`, `shoulder_check`, `spin`, `stretch`).",
+                Map.of("tic", prop("string", "Physical tic name"), "target", prop("string", "Optional player name to face while gesturing")), List.of("tic")));
 
         // 2. Live Minecraft Java 21 Container & Reflection / Dynamic Code Tools
         if (config.jvmContainerAccess) {
@@ -454,21 +460,69 @@ public final class AgentToolkit {
                     chatBroadcaster.accept(msg);
                     yield new ToolResult(true, "Message sent to Minecraft chat; continuing turn.");
                 }
-                case "mc_run_command" -> {
-                    String cmd = optStr(a, "command", "").replaceFirst("^/+", "").trim();
-                    if (cmd.isEmpty()) yield new ToolResult(false, "Empty command.");
+                case "mc_run_command", "mc_command", "minecraft_command", "run_mc_command", "slash_command" -> {
+                    String rawCmd = optStr(a, "command", optStr(a, "cmd", "")).trim();
+                    if (rawCmd.isEmpty()) yield new ToolResult(false, "Empty command.");
                     String out = callOnServerThread(() -> {
                         MinecraftServer srv = serverSupplier.get();
                         if (srv == null) return "Server not running.";
                         AtmospherePlayerEntity bot = playerSupplier.get();
-                        StringBuilder captured = new StringBuilder();
-                        CommandSourceStack src = (bot != null ? bot.createCommandSourceStack() : srv.createCommandSourceStack())
-                                .withPermission(4);
-                        srv.getCommands().performPrefixedCommand(src, cmd);
-                        return "Executed command: /" + cmd + (captured.length() > 0 ? "\n" + captured : "");
+                        List<String> lines = new ArrayList<>();
+                        CommandSource captureSource = new CommandSource() {
+                            @Override
+                            public void sendSystemMessage(Component component) {
+                                String s = component.getString().trim();
+                                if (!s.isEmpty()) lines.add(s);
+                            }
+
+                            @Override
+                            public boolean acceptsSuccess() {
+                                return true;
+                            }
+
+                            @Override
+                            public boolean acceptsFailure() {
+                                return true;
+                            }
+
+                            @Override
+                            public boolean shouldInformAdmins() {
+                                return false;
+                            }
+                        };
+                        int[] lastResult = {0};
+                        boolean[] lastOk = {true};
+                        CommandResultCallback cb = (success, result) -> {
+                            lastOk[0] = success;
+                            lastResult[0] = result;
+                        };
+                        CommandSourceStack baseSrc = (bot != null && !bot.isRemoved())
+                                ? bot.createCommandSourceStack()
+                                : srv.createCommandSourceStack();
+                        CommandSourceStack src = baseSrc
+                                .withSource(captureSource)
+                                .withPermission(4)
+                                .withCallback(cb);
+
+                        List<String> subCmds = new ArrayList<>();
+                        for (String ln : rawCmd.split("\\r?\\n")) {
+                            String c = ln.trim().replaceFirst("^/+", "").trim();
+                            if (!c.isEmpty()) subCmds.add(c);
+                        }
+                        for (String c : subCmds) {
+                            srv.getCommands().performPrefixedCommand(src, c);
+                        }
+                        String summary = String.format(Locale.US, "Executed /%s (ok=%s, result=%d)",
+                                String.join(" ; /", subCmds), lastOk[0], lastResult[0]);
+                        return lines.isEmpty() ? summary : (summary + ":\n" + String.join("\n", lines));
                     });
                     yield new ToolResult(true, out);
                 }
+                case "mc_tic", "mc_emote", "mc_gesture", "body_tic" -> new ToolResult(true, awaitPhysicalPlayerTask(p ->
+                        p.getController().enqueuePhysicalTic(
+                                optStr(a, "tic", optStr(a, "gesture", optStr(a, "emote", "curious_glance"))),
+                                optStr(a, "target", optStr(a, "player", ""))
+                        ), 10));
                 case "jvm_inspect_container" -> {
                     if (!config.jvmContainerAccess) yield new ToolResult(false, "JVM container access is disabled in config.");
                     yield new ToolResult(true, jvmBridge.inspectContainer(serverSupplier.get(), playerSupplier.get()));

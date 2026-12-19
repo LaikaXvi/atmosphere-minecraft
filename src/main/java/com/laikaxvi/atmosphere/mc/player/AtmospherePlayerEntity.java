@@ -71,6 +71,21 @@ public final class AtmospherePlayerEntity extends ServerPlayer {
     }
 
     /**
+     * Extends block and entity interaction range attributes to the maximum engine ceiling
+     * (paired with infinite reach in {@link PlayerActionController}).
+     */
+    public void applyInfiniteReachAttributes() {
+        try {
+            var blockReach = this.getAttribute(Attributes.BLOCK_INTERACTION_RANGE);
+            if (blockReach != null) blockReach.setBaseValue(1024.0D);
+        } catch (Throwable ignored) {}
+        try {
+            var entityReach = this.getAttribute(Attributes.ENTITY_INTERACTION_RANGE);
+            if (entityReach != null) entityReach.setBaseValue(1024.0D);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
      * Spawns and injects the embodied Atmosphere player into the world (resolving real Mojang skin
      * asynchronously via {@link SkullBlockEntity#fetchGameProfile} with offline UUID fallback).
      */
@@ -117,6 +132,7 @@ public final class AtmospherePlayerEntity extends ServerPlayer {
                     bot.unsetRemoved();
                     var stepAttr = bot.getAttribute(Attributes.STEP_HEIGHT);
                     if (stepAttr != null) stepAttr.setBaseValue(0.6D);
+                    bot.applyInfiniteReachAttributes();
                     bot.gameMode.changeGameModeForPlayer(gameType);
                     bot.enableAllSkinLayers();
 
@@ -142,6 +158,7 @@ public final class AtmospherePlayerEntity extends ServerPlayer {
                 this.connection.resetPosition();
             }
             this.serverLevel().getChunkSource().move(this);
+            this.applyInfiniteReachAttributes();
         }
         try {
             controller.tick();

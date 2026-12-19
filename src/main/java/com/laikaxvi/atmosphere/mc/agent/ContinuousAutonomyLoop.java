@@ -184,20 +184,30 @@ public final class ContinuousAutonomyLoop {
             live.getController().setCurrentEnergy(st.energy);
         }
 
-        // Urgent physical reflex: wake/react immediately if our embodied player just took damage!
+        // Urgent physical reflex: forward damage to the paired World mind (or handle locally in standalone mode)
         AtmospherePlayerEntity bot = playerSupplier.get();
         DamageSource recentDmg = (bot != null && !bot.isRemoved()) ? bot.consumeRecentDamage(8_000L) : null;
         if (recentDmg != null) {
-            if (st.isSleeping(now)) {
-                st = memoryStore.wakeFromSleep("Took damage in world", now, false);
-            }
             String attacker = recentDmg.getEntity() != null ? recentDmg.getEntity().getName().getString() : recentDmg.getMsgId();
             final String dmgAlert = "URGENT: Your physical player body just took damage from " + attacker + " (HP=" + String.format(Locale.US, "%.1f", bot.getHealth()) + ")!";
             MinecraftBridgeLink link = this.bridgeLink;
-            if (link != null && link.isBridgeActive()) {
-                link.sendUrgentEvent("damage", dmgAlert);
+            if (config.isWorldModeActive()) {
+                if (link != null) {
+                    link.sendUrgentEvent("damage", dmgAlert);
+                }
+                return;
+            }
+            if (st.isSleeping(now)) {
+                st = memoryStore.wakeFromSleep("Took damage in world", now, false);
             }
             worker.submit(() -> runAutonomousCycle(dmgAlert));
+            return;
+        }
+
+        // Pure Suit Principle: when paired to an Atmosphere World (`backendMode == "world"`),
+        // this mod is strictly the physical body/bridge suit — HIS own AutonomousMindLoop on the
+        // paired World owns all volitional autonomy, boredom/curiosity play, goals, and tics!
+        if (config.isWorldModeActive()) {
             return;
         }
 
@@ -206,12 +216,6 @@ public final class ContinuousAutonomyLoop {
             memoryStore.wakeFromSleep("Woke up naturally", now, false);
             AtmosphereLog.add("[mind] Woke up rested in the Minecraft world.");
             st = memoryStore.loadMindState();
-        }
-
-        // Yield gracefully if the paired Android World's AutonomousMindLoop just drove our body over HTTPBridge
-        MinecraftBridgeLink link = this.bridgeLink;
-        if (link != null && link.isBridgeActive() && (now - link.lastRemoteCommandAtMs()) < 35_000L) {
-            return;
         }
 
         boolean explicitDue = st.nextWakeAtMs > 0L && now >= st.nextWakeAtMs;

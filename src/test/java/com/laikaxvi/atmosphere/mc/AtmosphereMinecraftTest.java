@@ -466,4 +466,98 @@ class AtmosphereMinecraftTest {
             liveLanWorld.stop(0);
         }
     }
+
+    @Test
+    void blueprintContinuityRotatesRoofStairsMitersCornersConnectsFencesAndCompletesDoors(@TempDir Path tmpDir) {
+        AtmosphereConfig cfg = AtmosphereConfig.load(tmpDir.resolve("atmosphere.json"));
+        AgentMemoryStore store = new AgentMemoryStore(tmpDir.resolve("atmosphere"));
+        JvmContainerBridge jvm = new JvmContainerBridge();
+        AgentToolkit tk = new AgentToolkit(cfg, store, jvm, () -> null, () -> null, s -> {});
+
+        // 1. Gable roof house (x = 0..6, odd span = 7):
+        //    - Left slope (x < 3) MUST face EAST (ascending toward center X=3), NEVER sideways NORTH!
+        //    - Right slope (x > 3) MUST face WEST (ascending toward center X=3)!
+        //    - Center apex (x = 3) MUST be capped with oak_slab[type=bottom] (no lopsided stair ridge)!
+        //    - Gable end wall fill (z = 0 & z = 6) MUST default to oak_planks (not stairs)!
+        //    - 1-block oak_door at (3, 1, 0) MUST synthesize both lower & upper halves while counting 1 door item!
+        JsonObject gableCabin = JsonParser.parseString("""
+                {
+                  "name": "oriented_gable_house",
+                  "shapes": [
+                    {"type": "floor", "block": "cobblestone", "x1": 0, "y1": 0, "z1": 0, "x2": 6, "y2": 0, "z2": 6},
+                    {"type": "walls", "block": "oak_planks", "x1": 0, "y1": 1, "z1": 0, "x2": 6, "y2": 3, "z2": 6},
+                    {"type": "pillars", "block": "oak_log", "x1": 0, "y1": 1, "z1": 0, "x2": 6, "y2": 3, "z2": 6},
+                    {"type": "doorway", "x": 3, "y": 1, "z": 0, "width": 1, "height": 2},
+                    {"type": "set", "block": "oak_door", "x": 3, "y": 1, "z": 0},
+                    {"type": "window", "block": "glass_pane", "x1": 0, "y1": 2, "z1": 2, "x2": 0, "y2": 2, "z2": 4},
+                    {"type": "gable_roof", "block": "oak_stairs", "x1": 0, "y1": 4, "z1": 0, "x2": 6, "y2": 4, "z2": 6}
+                  ]
+                }
+                """).getAsJsonObject();
+        AgentToolkit.ToolResult preview = tk.executeTool("mc_preview_build", gableCabin);
+        assertTrue(preview.ok());
+        assertTrue(preview.output().contains("Block Continuity & Orientation"), "Expected continuity summary:\n" + preview.output());
+
+        var bp = tk.getBlueprintVisualizer().getBlueprint("oriented_gable_house");
+        assertNotNull(bp);
+
+        // Check West slope (x=0, y=4, z=3) -> facing=east, East slope (x=6, y=4, z=3) -> facing=west
+        String westEave = bp.grid[4][3][0];
+        String eastEave = bp.grid[4][3][6];
+        assertTrue(westEave.startsWith("oak_stairs[") && westEave.contains("facing=east") && westEave.contains("half=bottom"),
+                "West roof slope must face EAST (ascending toward ridge), got: " + westEave);
+        assertTrue(eastEave.startsWith("oak_stairs[") && eastEave.contains("facing=west") && eastEave.contains("half=bottom"),
+                "East roof slope must face WEST (ascending toward ridge), got: " + eastEave);
+
+        // Check Ridge Peak (x=3, y=7, z=3) -> oak_slab[type=bottom]
+        String ridge = bp.grid[7][3][3];
+        assertEquals("oak_slab[type=bottom]", ridge, "Odd-width gable apex should cap cleanly with matching bottom slab");
+
+        // Check Gable Triangle Wall Fill (x=3, y=5, z=0) -> oak_planks (NOT sideways oak_stairs!)
+        assertEquals("oak_planks", bp.grid[5][0][3], "Gable end triangle must fill with matching oak_planks, not stairs");
+
+        // Check 2-block Door synthesis & single-item Bill of Materials count
+        assertTrue(bp.grid[1][0][3].contains("half=lower"), "Bottom door cell must have half=lower: " + bp.grid[1][0][3]);
+        assertTrue(bp.grid[2][0][3].contains("half=upper"), "Top door cell must auto-populate half=upper: " + bp.grid[2][0][3]);
+        assertEquals(1, bp.materialCounts.get("oak_door"), "Two-half door must count as 1 oak_door item");
+
+        // Check Glass Pane continuity along Z (x=0, y=2, z=3 connects north=true & south=true)
+        String midPane = bp.grid[2][3][0];
+        assertTrue(midPane.contains("north=true") && midPane.contains("south=true"),
+                "Window glass_pane along West wall must connect north & south: " + midPane);
+
+        // 2. Pyramid / Hip Roof corner miter check + Sheep Farm fence pasture continuity check!
+        JsonObject hipAndPen = JsonParser.parseString("""
+                {
+                  "name": "hip_and_sheep_pen",
+                  "shapes": [
+                    {"type": "pyramid_roof", "block": "oak_stairs", "x1": 0, "y1": 0, "z1": 0, "x2": 4, "y2": 0, "z2": 4},
+                    {"type": "pen", "block": "oak_fence", "x1": 6, "y1": 0, "z1": 0, "x2": 10, "y2": 0, "z2": 4, "gate_side": "south"}
+                  ]
+                }
+                """).getAsJsonObject();
+        var bp2 = tk.getBlueprintVisualizer().compile(hipAndPen, 0, 64, 0);
+        // All 4 outer corners of pyramid roof must miter (outer_right / outer_left, never straight!)
+        assertTrue(bp2.grid[0][0][0].contains("shape=outer_"), "NW hip roof corner must miter: " + bp2.grid[0][0][0]);
+        assertTrue(bp2.grid[0][0][4].contains("shape=outer_"), "NE hip roof corner must miter: " + bp2.grid[0][0][4]);
+        assertTrue(bp2.grid[0][4][0].contains("shape=outer_"), "SW hip roof corner must miter: " + bp2.grid[0][4][0]);
+        assertTrue(bp2.grid[0][4][4].contains("shape=outer_"), "SE hip roof corner must miter: " + bp2.grid[0][4][4]);
+        // North edge faces south, South edge faces north
+        assertTrue(bp2.grid[0][0][2].contains("facing=south"), "North hip edge must face south: " + bp2.grid[0][0][2]);
+        assertTrue(bp2.grid[0][4][2].contains("facing=north"), "South hip edge must face north: " + bp2.grid[0][4][2]);
+
+        // Sheep pen NW corner (x=6, z=0) connects east=true & south=true, and south gate at (x=8, z=4) is oak_fence_gate
+        assertTrue(bp2.grid[0][0][6].contains("east=true") && bp2.grid[0][0][6].contains("south=true"),
+                "NW sheep pen fence corner must connect east & south: " + bp2.grid[0][0][6]);
+        assertTrue(bp2.grid[0][4][8].startsWith("oak_fence_gate["),
+                "South center of sheep pen must have aligned oak_fence_gate: " + bp2.grid[0][4][8]);
+
+        // 3. Verify mc_command alias & mc_tic tool registration
+        AgentToolkit.ToolResult cmdRes = tk.executeTool("mc_command", JsonParser.parseString("{\"command\":\"time query daytime\"}").getAsJsonObject());
+        assertTrue(cmdRes.ok());
+        assertTrue(cmdRes.output().contains("Server not running"));
+
+        AgentToolkit.ToolResult ticRes = tk.executeTool("mc_tic", JsonParser.parseString("{\"tic\":\"happy_bounce\"}").getAsJsonObject());
+        assertTrue(ticRes.ok());
+    }
 }

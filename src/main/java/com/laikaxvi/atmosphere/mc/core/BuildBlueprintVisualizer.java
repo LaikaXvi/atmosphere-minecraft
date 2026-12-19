@@ -68,6 +68,7 @@ public final class BuildBlueprintVisualizer {
         public final Map<String, Character> blockSymbols;
         public final Map<String, Integer> materialCounts;
         public final List<String> warnings;
+        public final String continuitySummary;
 
         CompiledBlueprint(
                 String name,
@@ -80,7 +81,8 @@ public final class BuildBlueprintVisualizer {
                 String[][][] grid,
                 Map<String, Character> blockSymbols,
                 Map<String, Integer> materialCounts,
-                List<String> warnings
+                List<String> warnings,
+                String continuitySummary
         ) {
             this.name = name;
             this.originX = originX;
@@ -93,6 +95,7 @@ public final class BuildBlueprintVisualizer {
             this.blockSymbols = blockSymbols;
             this.materialCounts = materialCounts;
             this.warnings = warnings;
+            this.continuitySummary = continuitySummary == null ? "" : continuitySummary;
         }
 
         public int totalBlocks() {
@@ -104,6 +107,7 @@ public final class BuildBlueprintVisualizer {
         /**
          * Returns world placements ordered bottom-up (`dy = 0 -> sizeY-1`), placing structural/opaque blocks
          * before fragile attached blocks (torches, lanterns, doors, glass panes, ladders) so nothing pops off.
+         * Two-block doors (`half=upper`) are placed atomically with their `half=lower` base so 1 door item is used.
          */
         public List<WorldBlockPlacement> orderedWorldPlacements() {
             List<RelVoxel> structural = new ArrayList<>();
@@ -113,6 +117,7 @@ public final class BuildBlueprintVisualizer {
                     for (int x = 0; x < sizeX; x++) {
                         String b = grid[y][z][x];
                         if (b == null || b.isEmpty() || isAir(b)) continue;
+                        if (isUpperDoorHalf(b)) continue;
                         RelVoxel rv = new RelVoxel(x, y, z, b);
                         if (isFragileAttachment(b)) attached.add(rv);
                         else structural.add(rv);
@@ -265,7 +270,7 @@ public final class BuildBlueprintVisualizer {
 
         if (rawVoxels.isEmpty()) {
             return new CompiledBlueprint(name, originX, originY, originZ, 0, 0, 0,
-                    new String[0][0][0], Map.of(), Map.of(), List.of("Blueprint is empty."));
+                    new String[0][0][0], Map.of(), Map.of(), List.of("Blueprint is empty."), "");
         }
 
         // Compute bounding box & normalize to 0..size-1 (shifting origin if negative offsets were used)
@@ -283,11 +288,18 @@ public final class BuildBlueprintVisualizer {
             parsedList.add(new RelVoxel(x, y, z, e.getValue()));
         }
 
+        // Allow 1 extra Y layer headroom if a 1-block bottom door needs its automatic upper door half at maxY+1
+        boolean needsDoorHeadroom = false;
+        for (RelVoxel v : parsedList) {
+            if (v.dy() == maxY && isDoorBlock(baseBlockId(v.blockId())) && !isUpperDoorHalf(v.blockId())) {
+                needsDoorHeadroom = true;
+                break;
+            }
+        }
         int sizeX = Math.min(64, maxX - minX + 1);
-        int sizeY = Math.min(64, maxY - minY + 1);
+        int sizeY = Math.min(64, maxY - minY + 1 + (needsDoorHeadroom ? 1 : 0));
         int sizeZ = Math.min(64, maxZ - minZ + 1);
         String[][][] grid = new String[sizeY][sizeZ][sizeX];
-        Map<String, Integer> counts = new LinkedHashMap<>();
 
         for (RelVoxel v : parsedList) {
             int nx = v.dx() - minX;
@@ -295,19 +307,35 @@ public final class BuildBlueprintVisualizer {
             int nz = v.dz() - minZ;
             if (nx >= 0 && nx < sizeX && ny >= 0 && ny < sizeY && nz >= 0 && nz < sizeZ) {
                 grid[ny][nz][nx] = v.blockId();
-                counts.merge(v.blockId(), 1, Integer::sum);
+            }
+        }
+
+        // Run automatic 3D block continuity & neighbor rotation pass (stairs, corner miters, log axes, fences/panes/walls, doors, gates, wall torches)
+        String continuitySummary = applyContinuityAndRotations(grid, sizeX, sizeY, sizeZ);
+
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (int y = 0; y < sizeY; y++) {
+            for (int z = 0; z < sizeZ; z++) {
+                for (int x = 0; x < sizeX; x++) {
+                    String b = grid[y][z][x];
+                    if (isAir(b) || isUpperDoorHalf(b)) continue;
+                    counts.merge(baseBlockId(b), 1, Integer::sum);
+                }
             }
         }
 
         Map<String, Character> symbols = assignDisplaySymbols(counts.keySet());
         List<String> warnings = auditStructure(grid, sizeX, sizeY, sizeZ);
+        if (!continuitySummary.isEmpty()) {
+            warnings.add("✓ Block Continuity & Orientation: " + continuitySummary);
+        }
         return new CompiledBlueprint(
                 name,
                 originX + minX,
                 originY + minY,
                 originZ + minZ,
                 sizeX, sizeY, sizeZ,
-                grid, symbols, counts, warnings
+                grid, symbols, counts, warnings, continuitySummary
         );
     }
 
@@ -368,9 +396,35 @@ public final class BuildBlueprintVisualizer {
                 }
             }
             case "pillars", "corners" -> {
+                String pBlock = isPillarBlock(baseBlockId(block)) && !block.contains("[") ? block + "[axis=y]" : block;
                 int[][] corners = {{minX, minZ}, {maxX, minZ}, {minX, maxZ}, {maxX, maxZ}};
                 for (int[] c : corners) {
-                    for (int y = minY; y <= maxY; y++) putOrClear(voxels, c[0], y, c[1], block);
+                    for (int y = minY; y <= maxY; y++) putOrClear(voxels, c[0], y, c[1], pBlock);
+                }
+            }
+            case "fence", "pen", "enclosure", "pasture" -> {
+                String fenceBlock = s.has("block") ? block : "oak_fence";
+                for (int y = minY; y <= maxY; y++) {
+                    for (int z = minZ; z <= maxZ; z++) {
+                        for (int x = minX; x <= maxX; x++) {
+                            if (x == minX || x == maxX || z == minZ || z == maxZ) {
+                                putOrClear(voxels, x, y, z, fenceBlock);
+                            }
+                        }
+                    }
+                }
+                boolean withGate = !s.has("gate") || s.get("gate").isJsonNull() || s.get("gate").getAsBoolean();
+                if (withGate && (maxX - minX >= 2 || maxZ - minZ >= 2)) {
+                    String gateBlock = normalizeBlockId(optStr(s, "gate_block", matchingGateForFence(baseBlockId(fenceBlock))));
+                    String side = optStr(s, "gate_side", "south").toLowerCase(Locale.ROOT);
+                    int gx = (minX + maxX) / 2;
+                    int gz = (minZ + maxZ) / 2;
+                    switch (side) {
+                        case "north" -> putOrClear(voxels, gx, minY, minZ, gateBlock + "[facing=south]");
+                        case "west" -> putOrClear(voxels, minX, minY, gz, gateBlock + "[facing=east]");
+                        case "east" -> putOrClear(voxels, maxX, minY, gz, gateBlock + "[facing=west]");
+                        default -> putOrClear(voxels, gx, minY, maxZ, gateBlock + "[facing=north]");
+                    }
                 }
             }
             case "doorway", "opening" -> {
@@ -404,40 +458,81 @@ public final class BuildBlueprintVisualizer {
                 int rz1 = minZ - overhang, rz2 = maxZ + overhang;
                 int span = alongZ ? (rx2 - rx1 + 1) : (rz2 - rz1 + 1);
                 int steps = (span + 1) / 2;
+                String baseRoof = baseBlockId(block);
+                boolean stairRoof = isStairBlock(baseRoof) && !block.contains("[");
+                String defaultGable = matchingFullBlockForRoof(baseRoof);
+                String gableFill = normalizeBlockId(optStr(s, "gable_block", defaultGable));
+                String ridgeCap = s.has("ridge_block")
+                        ? normalizeBlockId(optStr(s, "ridge_block", block))
+                        : (stairRoof ? matchingSlabForStairs(baseRoof) + "[type=bottom]" : block);
+
                 for (int step = 0; step < steps; step++) {
                     int ry = minY + step;
                     if (alongZ) {
+                        int lx = rx1 + step;
+                        int rx = rx2 - step;
                         for (int z = rz1; z <= rz2; z++) {
-                            putOrClear(voxels, rx1 + step, ry, z, block);
-                            putOrClear(voxels, rx2 - step, ry, z, block);
-                            // Fill gable end triangles cleanly
+                            if (lx == rx) {
+                                putOrClear(voxels, lx, ry, z, ridgeCap);
+                            } else {
+                                putOrClear(voxels, lx, ry, z, stairRoof ? baseRoof + "[facing=east,half=bottom]" : block);
+                                putOrClear(voxels, rx, ry, z, stairRoof ? baseRoof + "[facing=west,half=bottom]" : block);
+                            }
+                            // Fill gable end triangles with matching wall planks/stone (never sideways stairs!)
                             if ((z == minZ || z == maxZ) && step > 0) {
-                                for (int gx = rx1 + step + 1; gx < rx2 - step; gx++) {
-                                    putOrClear(voxels, gx, ry, z, normalizeBlockId(optStr(s, "gable_block", block)));
+                                for (int gx = lx + 1; gx < rx; gx++) {
+                                    putOrClear(voxels, gx, ry, z, gableFill);
                                 }
                             }
                         }
                     } else {
+                        int nz = rz1 + step;
+                        int sz = rz2 - step;
                         for (int x = rx1; x <= rx2; x++) {
-                            putOrClear(voxels, x, ry, rz1 + step, block);
-                            putOrClear(voxels, x, ry, rz2 - step, block);
+                            if (nz == sz) {
+                                putOrClear(voxels, x, ry, nz, ridgeCap);
+                            } else {
+                                putOrClear(voxels, x, ry, nz, stairRoof ? baseRoof + "[facing=south,half=bottom]" : block);
+                                putOrClear(voxels, x, ry, sz, stairRoof ? baseRoof + "[facing=north,half=bottom]" : block);
+                            }
                             if ((x == minX || x == maxX) && step > 0) {
-                                for (int gz = rz1 + step + 1; gz < rz2 - step; gz++) {
-                                    putOrClear(voxels, x, ry, gz, normalizeBlockId(optStr(s, "gable_block", block)));
+                                for (int gz = nz + 1; gz < sz; gz++) {
+                                    putOrClear(voxels, x, ry, gz, gableFill);
                                 }
                             }
                         }
                     }
                 }
             }
-            case "pyramid_roof" -> {
+            case "pyramid_roof", "hip_roof" -> {
+                String baseRoof = baseBlockId(block);
+                boolean stairRoof = isStairBlock(baseRoof) && !block.contains("[");
+                String apexCap = s.has("ridge_block")
+                        ? normalizeBlockId(optStr(s, "ridge_block", block))
+                        : (stairRoof ? matchingSlabForStairs(baseRoof) + "[type=bottom]" : block);
                 int step = 0;
                 while (minX + step <= maxX - step && minZ + step <= maxZ - step) {
                     int ry = minY + step;
-                    for (int x = minX + step; x <= maxX - step; x++) {
-                        for (int z = minZ + step; z <= maxZ - step; z++) {
-                            if (x == minX + step || x == maxX - step || z == minZ + step || z == maxZ - step) {
-                                putOrClear(voxels, x, ry, z, block);
+                    int xLo = minX + step, xHi = maxX - step;
+                    int zLo = minZ + step, zHi = maxZ - step;
+                    for (int x = xLo; x <= xHi; x++) {
+                        for (int z = zLo; z <= zHi; z++) {
+                            if (x == xLo || x == xHi || z == zLo || z == zHi) {
+                                if (xLo == xHi && zLo == zHi) {
+                                    putOrClear(voxels, x, ry, z, apexCap);
+                                } else if (!stairRoof) {
+                                    putOrClear(voxels, x, ry, z, block);
+                                } else if (z == zLo && x > xLo && x < xHi) {
+                                    putOrClear(voxels, x, ry, z, baseRoof + "[facing=south,half=bottom]");
+                                } else if (z == zHi && x > xLo && x < xHi) {
+                                    putOrClear(voxels, x, ry, z, baseRoof + "[facing=north,half=bottom]");
+                                } else if (x == xLo) {
+                                    // West edge + NW/SW corners (continuity pass miters corners into outer_right/outer_left!)
+                                    putOrClear(voxels, x, ry, z, baseRoof + "[facing=east,half=bottom]");
+                                } else {
+                                    // East edge + NE/SE corners
+                                    putOrClear(voxels, x, ry, z, baseRoof + "[facing=west,half=bottom]");
+                                }
                             }
                         }
                     }
@@ -445,12 +540,18 @@ public final class BuildBlueprintVisualizer {
                 }
             }
             case "line" -> {
+                String lineBlock = block;
+                if (isPillarBlock(baseBlockId(block)) && !block.contains("[")) {
+                    if (y1 == y2 && z1 == z2 && x1 != x2) lineBlock = block + "[axis=x]";
+                    else if (y1 == y2 && x1 == x2 && z1 != z2) lineBlock = block + "[axis=z]";
+                    else if (x1 == x2 && z1 == z2 && y1 != y2) lineBlock = block + "[axis=y]";
+                }
                 int steps = Math.max(1, Math.max(Math.abs(x2 - x1), Math.max(Math.abs(y2 - y1), Math.abs(z2 - z1))));
                 for (int i = 0; i <= steps; i++) {
                     int lx = (int) Math.round(x1 + (x2 - x1) * (i / (double) steps));
                     int ly = (int) Math.round(y1 + (y2 - y1) * (i / (double) steps));
                     int lz = (int) Math.round(z1 + (z2 - z1) * (i / (double) steps));
-                    putOrClear(voxels, lx, ly, lz, block);
+                    putOrClear(voxels, lx, ly, lz, lineBlock);
                 }
             }
             default -> putOrClear(voxels, x1, y1, z1, block);
@@ -646,7 +747,7 @@ public final class BuildBlueprintVisualizer {
                 for (int z = bp.sizeZ - 1; z >= 0; z--) {
                     String b = bp.grid[y][z][x];
                     if (!isAir(b)) {
-                        ch = bp.blockSymbols.getOrDefault(b, '#');
+                        ch = symbolForCell(bp, b, false);
                         break;
                     }
                 }
@@ -658,7 +759,7 @@ public final class BuildBlueprintVisualizer {
                 for (int x = bp.sizeX - 1; x >= 0; x--) {
                     String b = bp.grid[y][z][x];
                     if (!isAir(b)) {
-                        ch = bp.blockSymbols.getOrDefault(b, '#');
+                        ch = symbolForCell(bp, b, false);
                         break;
                     }
                 }
@@ -667,8 +768,8 @@ public final class BuildBlueprintVisualizer {
             sb.append(String.format(Locale.US, "Y+%02d | %-34s Y+%02d | %s\n", y, frontRow, y, sideRow));
         }
 
-        // 2. Top-Down Roof / Footprint Projection
-        sb.append("\n[Top-Down View (X across, Z down)]\n");
+        // 2. Top-Down Roof / Footprint Projection (shows stair slope direction arrows > < v ^ and corner miters +!)
+        sb.append("\n[Top-Down View (X across, Z down; stair slopes: `>`=east, `<`=west, `v`=south, `^`=north, `+`=corner miter)]\n");
         for (int z = 0; z < Math.min(bp.sizeZ, 24); z++) {
             sb.append(String.format(Locale.US, "Z+%02d | ", z));
             for (int x = 0; x < Math.min(bp.sizeX, 36); x++) {
@@ -676,7 +777,7 @@ public final class BuildBlueprintVisualizer {
                 for (int y = bp.sizeY - 1; y >= 0; y--) {
                     String b = bp.grid[y][z][x];
                     if (!isAir(b)) {
-                        ch = bp.blockSymbols.getOrDefault(b, '#');
+                        ch = symbolForCell(bp, b, true);
                         break;
                     }
                 }
@@ -694,7 +795,7 @@ public final class BuildBlueprintVisualizer {
                 sb.append("  ");
                 for (int x = 0; x < Math.min(bp.sizeX, 36); x++) {
                     String b = bp.grid[y][z][x];
-                    sb.append(isAir(b) ? '.' : bp.blockSymbols.getOrDefault(b, '#'));
+                    sb.append(isAir(b) ? '.' : symbolForCell(bp, b, true));
                 }
                 sb.append('\n');
             }
@@ -805,7 +906,8 @@ public final class BuildBlueprintVisualizer {
         return 0xFF000000 | (r << 16) | (g << 8) | b;
     }
 
-    private static int colorForBlock(String id) {
+    private static int colorForBlock(String rawSpec) {
+        String id = baseBlockId(rawSpec);
         if (id.contains("glass")) return 0x8FD8F8;
         if (id.contains("spruce")) return 0x6B4C35;
         if (id.contains("birch")) return 0xD7CB9B;
@@ -888,10 +990,11 @@ public final class BuildBlueprintVisualizer {
     }
 
     private static int countMatchingInventory(Map<String, Integer> inv, String blockPath) {
+        String wanted = baseBlockId(blockPath);
         int total = 0;
         for (var e : inv.entrySet()) {
-            String k = normalizeBlockId(e.getKey());
-            if (k.equals(blockPath)) total += e.getValue();
+            String k = baseBlockId(e.getKey());
+            if (k.equals(wanted)) total += e.getValue();
         }
         return total;
     }
@@ -901,26 +1004,557 @@ public final class BuildBlueprintVisualizer {
         String s = raw.trim().toLowerCase(Locale.ROOT);
         if (s.startsWith("minecraft:")) s = s.substring("minecraft:".length());
         if (s.isEmpty() || "none".equals(s) || "empty".equals(s)) return "air";
+        int br = s.indexOf('[');
+        if (br > 0 && s.endsWith("]")) {
+            String base = s.substring(0, br).trim();
+            Map<String, String> props = parseStateProps(s);
+            return formatBlockSpec(base, props);
+        }
         return s;
     }
 
+    public static String baseBlockId(String spec) {
+        if (spec == null) return "air";
+        String s = spec.trim().toLowerCase(Locale.ROOT);
+        if (s.startsWith("minecraft:")) s = s.substring("minecraft:".length());
+        int br = s.indexOf('[');
+        if (br >= 0) s = s.substring(0, br).trim();
+        return s.isEmpty() ? "air" : s;
+    }
+
+    public static Map<String, String> parseStateProps(String spec) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (spec == null) return out;
+        int open = spec.indexOf('[');
+        int close = spec.lastIndexOf(']');
+        if (open < 0 || close <= open + 1) return out;
+        String inner = spec.substring(open + 1, close);
+        for (String pair : inner.split(",")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0) {
+                String k = pair.substring(0, eq).trim().toLowerCase(Locale.ROOT);
+                String v = pair.substring(eq + 1).trim().toLowerCase(Locale.ROOT);
+                if (!k.isEmpty() && !v.isEmpty()) out.put(k, v);
+            }
+        }
+        return out;
+    }
+
+    public static String formatBlockSpec(String baseId, Map<String, String> props) {
+        if (props == null || props.isEmpty()) return baseId;
+        StringBuilder sb = new StringBuilder(baseId).append('[');
+        boolean first = true;
+        for (var e : props.entrySet()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.append(']').toString();
+    }
+
     public static boolean isAir(String id) {
-        return id == null || id.isEmpty() || "air".equals(id) || "cave_air".equals(id) || "void_air".equals(id);
+        String b = baseBlockId(id);
+        return b.isEmpty() || "air".equals(b) || "cave_air".equals(b) || "void_air".equals(b);
+    }
+
+    public static boolean isUpperDoorHalf(String spec) {
+        if (spec == null || !isDoorBlock(baseBlockId(spec))) return false;
+        return "upper".equals(parseStateProps(spec).get("half"));
     }
 
     private static boolean isPassableInBlueprint(String id) {
-        return isAir(id) || id.contains("torch") || id.contains("door") || id.contains("sign")
-                || id.contains("carpet") || id.contains("pressure_plate") || id.contains("button");
+        String b = baseBlockId(id);
+        return isAir(b) || b.contains("torch") || isDoorBlock(b) || b.contains("sign")
+                || b.contains("carpet") || b.contains("pressure_plate") || b.contains("button")
+                || b.endsWith("_fence_gate");
     }
 
     private static boolean isDoorOrAir(String id) {
-        return isAir(id) || id.contains("door") || id.contains("gate");
+        String b = baseBlockId(id);
+        return isAir(b) || isDoorBlock(b) || b.endsWith("_fence_gate");
     }
 
     private static boolean isFragileAttachment(String id) {
-        return id.contains("torch") || id.contains("lantern") || id.contains("door")
-                || id.contains("ladder") || id.contains("sign") || id.contains("button")
-                || id.contains("lever") || id.contains("bed") || id.contains("carpet");
+        String b = baseBlockId(id);
+        return b.contains("torch") || b.contains("lantern") || isDoorBlock(b)
+                || b.contains("ladder") || b.contains("sign") || b.contains("button")
+                || b.contains("lever") || b.contains("bed") || b.contains("carpet");
+    }
+
+    private static char symbolForCell(CompiledBlueprint bp, String spec, boolean directionalStairs) {
+        String base = baseBlockId(spec);
+        if (directionalStairs && isStairBlock(base)) {
+            Map<String, String> props = parseStateProps(spec);
+            String shape = props.getOrDefault("shape", "straight");
+            if (!"straight".equals(shape)) return '+';
+            return switch (props.getOrDefault("facing", "north")) {
+                case "east" -> '>';
+                case "west" -> '<';
+                case "south" -> 'v';
+                case "north" -> '^';
+                default -> bp.blockSymbols.getOrDefault(base, 'R');
+            };
+        }
+        return bp.blockSymbols.getOrDefault(base, '#');
+    }
+
+    // =========================================================================
+    // 3D ARCHITECTURAL CONTINUITY & AUTO-ROTATION ENGINE
+    // =========================================================================
+
+    private static final String[] CARDINALS = {"north", "east", "south", "west"};
+    private static final int[][] CARDINAL_DXZ = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
+
+    private static int dirIndex(String dir) {
+        return switch (dir) {
+            case "north" -> 0;
+            case "east" -> 1;
+            case "south" -> 2;
+            case "west" -> 3;
+            default -> 0;
+        };
+    }
+
+    private static String rotateCW(String dir) {
+        return CARDINALS[(dirIndex(dir) + 1) & 3];
+    }
+
+    private static String rotateCCW(String dir) {
+        return CARDINALS[(dirIndex(dir) + 3) & 3];
+    }
+
+    private static String oppositeDir(String dir) {
+        return CARDINALS[(dirIndex(dir) + 2) & 3];
+    }
+
+    public static boolean isStairBlock(String base) {
+        return base.endsWith("_stairs");
+    }
+
+    public static boolean isSlabBlock(String base) {
+        return base.endsWith("_slab");
+    }
+
+    public static boolean isDoorBlock(String base) {
+        return base.endsWith("_door") && !base.contains("trapdoor");
+    }
+
+    public static boolean isFenceBlock(String base) {
+        return base.endsWith("_fence");
+    }
+
+    public static boolean isFenceGateBlock(String base) {
+        return base.endsWith("_fence_gate");
+    }
+
+    public static boolean isPaneOrBarsBlock(String base) {
+        return base.endsWith("glass_pane") || "iron_bars".equals(base);
+    }
+
+    public static boolean isWallBlock(String base) {
+        return base.endsWith("_wall") && !base.contains("torch") && !base.contains("sign")
+                && !base.contains("banner") && !base.contains("skull") && !base.contains("head")
+                && !base.contains("fan") && !base.contains("coral");
+    }
+
+    public static boolean isPillarBlock(String base) {
+        return base.endsWith("_log") || base.endsWith("_wood") || base.endsWith("_stem")
+                || base.endsWith("_hyphae") || base.endsWith("_pillar")
+                || "basalt".equals(base) || "polished_basalt".equals(base)
+                || "chain".equals(base) || "hay_block".equals(base) || "bone_block".equals(base);
+    }
+
+    private static boolean isOpaqueWallLike(String spec) {
+        if (isAir(spec)) return false;
+        String b = baseBlockId(spec);
+        return !isStairBlock(b) && !isSlabBlock(b) && !isDoorBlock(b)
+                && !isFenceBlock(b) && !isFenceGateBlock(b) && !isPaneOrBarsBlock(b)
+                && !isFragileAttachment(b);
+    }
+
+    private static String matchingSlabForStairs(String stairBase) {
+        String stem = stairBase.substring(0, stairBase.length() - "_stairs".length());
+        return stem + "_slab";
+    }
+
+    private static String matchingFullBlockForRoof(String roofBase) {
+        if (!roofBase.endsWith("_stairs")) return roofBase;
+        String stem = roofBase.substring(0, roofBase.length() - "_stairs".length());
+        if (Set.of("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo", "crimson", "warped").contains(stem)) {
+            return stem + "_planks";
+        }
+        if (stem.endsWith("_brick")) return stem + "s";
+        if ("brick".equals(stem)) return "bricks";
+        if (stem.endsWith("_tile")) return stem + "s";
+        return stem;
+    }
+
+    private static String matchingGateForFence(String fenceBase) {
+        if (fenceBase.endsWith("_fence") && !"nether_brick_fence".equals(fenceBase)) {
+            return fenceBase + "_gate";
+        }
+        return "oak_fence_gate";
+    }
+
+    private static String cellAt(String[][][] grid, int sx, int sy, int sz, int x, int y, int z) {
+        if (x < 0 || x >= sx || y < 0 || y >= sy || z < 0 || z >= sz) return null;
+        return grid[y][z][x];
+    }
+
+    private static String applyContinuityAndRotations(String[][][] grid, int sx, int sy, int sz) {
+        int orientedStairs = 0;
+        int miteredCorners = 0;
+        int alignedPillars = 0;
+        int connectedJoins = 0;
+        int completedDoors = 0;
+
+        // 1. Complete 2-block doors (`half=lower` + `half=upper`) & pair double-door hinges
+        for (int y = 0; y < sy; y++) {
+            for (int z = 0; z < sz; z++) {
+                for (int x = 0; x < sx; x++) {
+                    String spec = grid[y][z][x];
+                    if (isAir(spec)) continue;
+                    String base = baseBlockId(spec);
+                    if (!isDoorBlock(base)) continue;
+                    Map<String, String> props = parseStateProps(spec);
+                    if ("upper".equals(props.get("half"))) continue;
+
+                    // Skip if the block below is already the lower half of this same door
+                    String below = cellAt(grid, sx, sy, sz, x, y - 1, z);
+                    if (below != null && baseBlockId(below).equals(base) && "lower".equals(parseStateProps(below).get("half"))) {
+                        props.put("half", "upper");
+                        Map<String, String> belowProps = parseStateProps(below);
+                        props.putIfAbsent("facing", belowProps.getOrDefault("facing", "south"));
+                        props.putIfAbsent("hinge", belowProps.getOrDefault("hinge", "left"));
+                        grid[y][z][x] = formatBlockSpec(base, props);
+                        continue;
+                    }
+
+                    boolean wallX = !isAir(cellAt(grid, sx, sy, sz, x - 1, y, z)) || !isAir(cellAt(grid, sx, sy, sz, x + 1, y, z));
+                    boolean wallZ = !isAir(cellAt(grid, sx, sy, sz, x, y, z - 1)) || !isAir(cellAt(grid, sx, sy, sz, x, y, z + 1));
+                    if (!props.containsKey("facing")) {
+                        if (wallX && !wallZ) {
+                            props.put("facing", z < sz / 2 ? "south" : "north");
+                        } else if (wallZ && !wallX) {
+                            props.put("facing", x < sx / 2 ? "east" : "west");
+                        } else {
+                            props.put("facing", "south");
+                        }
+                    }
+                    if (!props.containsKey("hinge")) {
+                        String f = props.get("facing");
+                        int[] rightVec = CARDINAL_DXZ[dirIndex(rotateCW(f))];
+                        String rightNeighbor = cellAt(grid, sx, sy, sz, x + rightVec[0], y, z + rightVec[1]);
+                        int[] leftVec = CARDINAL_DXZ[dirIndex(rotateCCW(f))];
+                        String leftNeighbor = cellAt(grid, sx, sy, sz, x + leftVec[0], y, z + leftVec[1]);
+                        if (rightNeighbor != null && isDoorBlock(baseBlockId(rightNeighbor))) {
+                            props.put("hinge", "left");
+                        } else if (leftNeighbor != null && isDoorBlock(baseBlockId(leftNeighbor))) {
+                            props.put("hinge", "right");
+                        } else {
+                            props.put("hinge", "left");
+                        }
+                    }
+                    props.put("half", "lower");
+                    grid[y][z][x] = formatBlockSpec(base, props);
+                    completedDoors++;
+
+                    if (y + 1 < sy) {
+                        String above = grid[y + 1][z][x];
+                        if (isAir(above) || baseBlockId(above).equals(base)) {
+                            Map<String, String> upProps = new LinkedHashMap<>(props);
+                            upProps.put("half", "upper");
+                            grid[y + 1][z][x] = formatBlockSpec(base, upProps);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Infer stair slope `facing` & `half` from 3D neighbor ascent/descent & roof geometry
+        String[][][] inferredStairFacing = new String[sy][sz][sx];
+        for (int y = 0; y < sy; y++) {
+            for (int z = 0; z < sz; z++) {
+                for (int x = 0; x < sx; x++) {
+                    String spec = grid[y][z][x];
+                    if (isAir(spec)) continue;
+                    String base = baseBlockId(spec);
+                    if (!isStairBlock(base)) continue;
+                    Map<String, String> props = parseStateProps(spec);
+                    if (props.containsKey("facing")) {
+                        inferredStairFacing[y][z][x] = props.get("facing");
+                        orientedStairs++;
+                        continue;
+                    }
+                    int bestScore = Integer.MIN_VALUE;
+                    String bestDir = null;
+                    boolean tied = false;
+                    for (int d = 0; d < 4; d++) {
+                        int dx = CARDINAL_DXZ[d][0];
+                        int dz = CARDINAL_DXZ[d][1];
+                        int score = 0;
+                        String upAhead = cellAt(grid, sx, sy, sz, x + dx, y + 1, z + dz);
+                        String downBehind = cellAt(grid, sx, sy, sz, x - dx, y - 1, z - dz);
+                        String aheadSame = cellAt(grid, sx, sy, sz, x + dx, y, z + dz);
+                        String behindSame = cellAt(grid, sx, sy, sz, x - dx, y, z - dz);
+
+                        if (!isAir(upAhead)) score += 7;
+                        if (!isAir(downBehind)) score += 5;
+                        if (!isAir(aheadSame) && !isStairBlock(baseBlockId(aheadSame)) && isAir(behindSame)) score += 4;
+                        if (isOpaqueWallLike(behindSame) && isAir(aheadSame)) score -= 6;
+
+                        // Slight bias toward center of blueprint so outer eaves always slope upward toward the roof peak!
+                        double centerDx = (sx - 1) * 0.5 - x;
+                        double centerDz = (sz - 1) * 0.5 - z;
+                        if (dx * centerDx + dz * centerDz > 0.25) score += 1;
+
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestDir = CARDINALS[d];
+                            tied = false;
+                        } else if (score == bestScore) {
+                            tied = true;
+                        }
+                    }
+                    inferredStairFacing[y][z][x] = (!tied && bestDir != null) ? bestDir : (bestDir != null ? bestDir : "north");
+                }
+            }
+        }
+
+        // Write stair `facing` + `half` first so Pass 3 can compute exact corner miters across all neighbors
+        for (int y = 0; y < sy; y++) {
+            for (int z = 0; z < sz; z++) {
+                for (int x = 0; x < sx; x++) {
+                    String spec = grid[y][z][x];
+                    if (isAir(spec) || !isStairBlock(baseBlockId(spec))) continue;
+                    String base = baseBlockId(spec);
+                    Map<String, String> props = parseStateProps(spec);
+                    if (!props.containsKey("facing")) {
+                        props.put("facing", inferredStairFacing[y][z][x] != null ? inferredStairFacing[y][z][x] : "north");
+                        orientedStairs++;
+                    }
+                    if (!props.containsKey("half")) {
+                        boolean solidAbove = isOpaqueWallLike(cellAt(grid, sx, sy, sz, x, y + 1, z));
+                        boolean airBelow = isAir(cellAt(grid, sx, sy, sz, x, y - 1, z));
+                        props.put("half", (solidAbove && airBelow) ? "top" : "bottom");
+                    }
+                    grid[y][z][x] = formatBlockSpec(base, props);
+                }
+            }
+        }
+
+        // 3. Compute exact Minecraft Stair corner miter (`shape=outer_left|outer_right|inner_left|inner_right`)
+        for (int y = 0; y < sy; y++) {
+            for (int z = 0; z < sz; z++) {
+                for (int x = 0; x < sx; x++) {
+                    String spec = grid[y][z][x];
+                    if (isAir(spec) || !isStairBlock(baseBlockId(spec))) continue;
+                    String base = baseBlockId(spec);
+                    Map<String, String> props = parseStateProps(spec);
+                    if (!props.containsKey("shape")) {
+                        String facing = props.getOrDefault("facing", "north");
+                        String half = props.getOrDefault("half", "bottom");
+                        String shape = computeStairCornerShape(grid, sx, sy, sz, x, y, z, facing, half);
+                        props.put("shape", shape);
+                        if (!"straight".equals(shape)) miteredCorners++;
+                        grid[y][z][x] = formatBlockSpec(base, props);
+                    } else if (!"straight".equals(props.get("shape"))) {
+                        miteredCorners++;
+                    }
+                }
+            }
+        }
+
+        // 4. Logs/pillars (`axis`), Fences/Panes/Walls (`north/south/east/west`), Fence Gates, and Wall Furniture/Torches
+        for (int y = 0; y < sy; y++) {
+            for (int z = 0; z < sz; z++) {
+                for (int x = 0; x < sx; x++) {
+                    String spec = grid[y][z][x];
+                    if (isAir(spec)) continue;
+                    String base = baseBlockId(spec);
+                    Map<String, String> props = parseStateProps(spec);
+
+                    if (isPillarBlock(base)) {
+                        if (!props.containsKey("axis")) {
+                            boolean cy = samePillarFamily(base, cellAt(grid, sx, sy, sz, x, y - 1, z))
+                                    || samePillarFamily(base, cellAt(grid, sx, sy, sz, x, y + 1, z));
+                            boolean cx = samePillarFamily(base, cellAt(grid, sx, sy, sz, x - 1, y, z))
+                                    || samePillarFamily(base, cellAt(grid, sx, sy, sz, x + 1, y, z));
+                            boolean cz = samePillarFamily(base, cellAt(grid, sx, sy, sz, x, y, z - 1))
+                                    || samePillarFamily(base, cellAt(grid, sx, sy, sz, x, y, z + 1));
+                            String axis = cy ? "y" : (cx && !cz ? "x" : (cz && !cx ? "z" : "y"));
+                            props.put("axis", axis);
+                            grid[y][z][x] = formatBlockSpec(base, props);
+                        }
+                        alignedPillars++;
+                    } else if (isFenceGateBlock(base)) {
+                        if (!props.containsKey("facing")) {
+                            boolean fenceX = connectsToFenceOrWall(cellAt(grid, sx, sy, sz, x - 1, y, z))
+                                    || connectsToFenceOrWall(cellAt(grid, sx, sy, sz, x + 1, y, z));
+                            boolean fenceZ = connectsToFenceOrWall(cellAt(grid, sx, sy, sz, x, y, z - 1))
+                                    || connectsToFenceOrWall(cellAt(grid, sx, sy, sz, x, y, z + 1));
+                            props.put("facing", (fenceZ && !fenceX) ? "east" : "south");
+                            grid[y][z][x] = formatBlockSpec(base, props);
+                        }
+                        connectedJoins++;
+                    } else if (isFenceBlock(base) || isPaneOrBarsBlock(base)) {
+                        boolean any = false;
+                        for (int d = 0; d < 4; d++) {
+                            String dirName = CARDINALS[d];
+                            String nb = cellAt(grid, sx, sy, sz, x + CARDINAL_DXZ[d][0], y, z + CARDINAL_DXZ[d][1]);
+                            boolean conn = isFenceBlock(base) ? connectsToFence(nb) : connectsToPane(nb);
+                            props.putIfAbsent(dirName, Boolean.toString(conn));
+                            if (conn) any = true;
+                        }
+                        grid[y][z][x] = formatBlockSpec(base, props);
+                        if (any) connectedJoins++;
+                    } else if (isWallBlock(base)) {
+                        int connCount = 0;
+                        boolean n = false, e = false, s = false, w = false;
+                        for (int d = 0; d < 4; d++) {
+                            String dirName = CARDINALS[d];
+                            String nb = cellAt(grid, sx, sy, sz, x + CARDINAL_DXZ[d][0], y, z + CARDINAL_DXZ[d][1]);
+                            boolean conn = connectsToFenceOrWall(nb);
+                            props.putIfAbsent(dirName, conn ? "low" : "none");
+                            if (conn) {
+                                connCount++;
+                                if (d == 0) n = true;
+                                if (d == 1) e = true;
+                                if (d == 2) s = true;
+                                if (d == 3) w = true;
+                            }
+                        }
+                        boolean straightLine = (connCount == 2) && ((n && s) || (e && w));
+                        boolean hasAbove = !isAir(cellAt(grid, sx, sy, sz, x, y + 1, z));
+                        props.putIfAbsent("up", Boolean.toString(!straightLine || hasAbove));
+                        grid[y][z][x] = formatBlockSpec(base, props);
+                        if (connCount > 0) connectedJoins++;
+                    } else if (("torch".equals(base) || "soul_torch".equals(base) || "redstone_torch".equals(base))
+                            && isAir(cellAt(grid, sx, sy, sz, x, y - 1, z))) {
+                        // Mid-air torch beside a wall -> automatically mount as wall_torch facing away from wall!
+                        for (int d = 0; d < 4; d++) {
+                            String behind = cellAt(grid, sx, sy, sz, x - CARDINAL_DXZ[d][0], y, z - CARDINAL_DXZ[d][1]);
+                            if (isOpaqueWallLike(behind)) {
+                                String wallTorchId = "torch".equals(base) ? "wall_torch"
+                                        : base.replace("_torch", "_wall_torch");
+                                Map<String, String> wtProps = new LinkedHashMap<>();
+                                wtProps.put("facing", CARDINALS[d]);
+                                grid[y][z][x] = formatBlockSpec(wallTorchId, wtProps);
+                                break;
+                            }
+                        }
+                    } else if (isHorizontalFurniture(base) && !props.containsKey("facing")) {
+                        String bestFacing = chooseInteriorFacing(grid, sx, sy, sz, x, y, z);
+                        props.put("facing", bestFacing);
+                        grid[y][z][x] = formatBlockSpec(base, props);
+                    }
+                }
+            }
+        }
+
+        List<String> parts = new ArrayList<>();
+        if (orientedStairs > 0) {
+            parts.add(orientedStairs + " stair(s) aligned to slope" + (miteredCorners > 0 ? " (" + miteredCorners + " corner miters)" : ""));
+        }
+        if (alignedPillars > 0) parts.add(alignedPillars + " log/pillar beam(s) axis-aligned");
+        if (connectedJoins > 0) parts.add(connectedJoins + " connected fence/pane/wall/gate node(s)");
+        if (completedDoors > 0) parts.add(completedDoors + " two-block door(s) oriented");
+        return String.join(", ", parts);
+    }
+
+    private static String computeStairCornerShape(
+            String[][][] grid, int sx, int sy, int sz,
+            int x, int y, int z, String facing, String half
+    ) {
+        int fi = dirIndex(facing);
+        String frontSpec = cellAt(grid, sx, sy, sz, x + CARDINAL_DXZ[fi][0], y, z + CARDINAL_DXZ[fi][1]);
+        if (frontSpec != null && isStairBlock(baseBlockId(frontSpec))) {
+            Map<String, String> fp = parseStateProps(frontSpec);
+            if (half.equals(fp.getOrDefault("half", "bottom"))) {
+                String f2 = fp.getOrDefault("facing", "north");
+                if (f2.equals(rotateCCW(facing)) && !isSameStairAt(grid, sx, sy, sz, x, y, z, rotateCW(facing), facing, half)) {
+                    return "outer_left";
+                }
+                if (f2.equals(rotateCW(facing)) && !isSameStairAt(grid, sx, sy, sz, x, y, z, rotateCCW(facing), facing, half)) {
+                    return "outer_right";
+                }
+            }
+        }
+
+        int bi = dirIndex(oppositeDir(facing));
+        String backSpec = cellAt(grid, sx, sy, sz, x + CARDINAL_DXZ[bi][0], y, z + CARDINAL_DXZ[bi][1]);
+        if (backSpec != null && isStairBlock(baseBlockId(backSpec))) {
+            Map<String, String> bp = parseStateProps(backSpec);
+            if (half.equals(bp.getOrDefault("half", "bottom"))) {
+                String f2 = bp.getOrDefault("facing", "north");
+                if (f2.equals(rotateCCW(facing)) && !isSameStairAt(grid, sx, sy, sz, x, y, z, rotateCCW(facing), facing, half)) {
+                    return "inner_left";
+                }
+                if (f2.equals(rotateCW(facing)) && !isSameStairAt(grid, sx, sy, sz, x, y, z, rotateCW(facing), facing, half)) {
+                    return "inner_right";
+                }
+            }
+        }
+        return "straight";
+    }
+
+    private static boolean isSameStairAt(
+            String[][][] grid, int sx, int sy, int sz,
+            int ox, int oy, int oz, String offsetDir, String expectedFacing, String expectedHalf
+    ) {
+        int di = dirIndex(offsetDir);
+        String s = cellAt(grid, sx, sy, sz, ox + CARDINAL_DXZ[di][0], oy, oz + CARDINAL_DXZ[di][1]);
+        if (s == null || !isStairBlock(baseBlockId(s))) return false;
+        Map<String, String> p = parseStateProps(s);
+        return expectedFacing.equals(p.getOrDefault("facing", "north"))
+                && expectedHalf.equals(p.getOrDefault("half", "bottom"));
+    }
+
+    private static boolean samePillarFamily(String base, String otherSpec) {
+        if (isAir(otherSpec)) return false;
+        String ob = baseBlockId(otherSpec);
+        return ob.equals(base) || (isPillarBlock(ob) && isPillarBlock(base));
+    }
+
+    private static boolean connectsToFence(String neighborSpec) {
+        if (isAir(neighborSpec)) return false;
+        String b = baseBlockId(neighborSpec);
+        return isFenceBlock(b) || isFenceGateBlock(b) || isOpaqueWallLike(neighborSpec);
+    }
+
+    private static boolean connectsToPane(String neighborSpec) {
+        if (isAir(neighborSpec)) return false;
+        String b = baseBlockId(neighborSpec);
+        return isPaneOrBarsBlock(b) || b.contains("glass") || isWallBlock(b) || isOpaqueWallLike(neighborSpec);
+    }
+
+    private static boolean connectsToFenceOrWall(String neighborSpec) {
+        if (isAir(neighborSpec)) return false;
+        String b = baseBlockId(neighborSpec);
+        return isWallBlock(b) || isFenceBlock(b) || isFenceGateBlock(b) || isPaneOrBarsBlock(b) || isOpaqueWallLike(neighborSpec);
+    }
+
+    private static boolean isHorizontalFurniture(String base) {
+        return "chest".equals(base) || "trapped_chest".equals(base) || "ender_chest".equals(base)
+                || "furnace".equals(base) || "blast_furnace".equals(base) || "smoker".equals(base)
+                || "ladder".equals(base) || "lectern".equals(base) || "loom".equals(base)
+                || "stonecutter".equals(base) || "anvil".equals(base) || base.endsWith("glazed_terracotta");
+    }
+
+    private static String chooseInteriorFacing(String[][][] grid, int sx, int sy, int sz, int x, int y, int z) {
+        for (int d = 0; d < 4; d++) {
+            String behind = cellAt(grid, sx, sy, sz, x - CARDINAL_DXZ[d][0], y, z - CARDINAL_DXZ[d][1]);
+            String front = cellAt(grid, sx, sy, sz, x + CARDINAL_DXZ[d][0], y, z + CARDINAL_DXZ[d][1]);
+            if (isOpaqueWallLike(behind) && isAir(front)) {
+                return CARDINALS[d];
+            }
+        }
+        for (int d = 0; d < 4; d++) {
+            if (isAir(cellAt(grid, sx, sy, sz, x + CARDINAL_DXZ[d][0], y, z + CARDINAL_DXZ[d][1]))) {
+                return CARDINALS[d];
+            }
+        }
+        return "south";
     }
 
     private static void putOrClear(Map<String, String> voxels, int x, int y, int z, String blockId) {
