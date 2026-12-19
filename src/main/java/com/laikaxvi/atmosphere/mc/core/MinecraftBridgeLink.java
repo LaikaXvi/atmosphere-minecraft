@@ -33,6 +33,7 @@ import java.util.function.Supplier;
 public final class MinecraftBridgeLink {
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
@@ -44,8 +45,10 @@ public final class MinecraftBridgeLink {
     private final Consumer<String> chatBroadcaster;
 
     private final String sessionId = "mc_" + UUID.randomUUID().toString().substring(0, 8);
+    private final Object wakeLock = new Object();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean bridgeSupportedAndActive = new AtomicBoolean(false);
+    private final AtomicLong lastSuccessfulSyncMs = new AtomicLong(0L);
     private final AtomicLong lastRemoteCommandAtMs = new AtomicLong(0L);
     private volatile Thread syncThread;
 
@@ -74,6 +77,7 @@ public final class MinecraftBridgeLink {
     public synchronized void stop() {
         running.set(false);
         bridgeSupportedAndActive.set(false);
+        wakeSyncLoop();
         Thread t = syncThread;
         if (t != null) t.interrupt();
         syncThread = null;
@@ -82,8 +86,80 @@ public final class MinecraftBridgeLink {
     /** Wakes or reconnects immediately right after `/atm pair <code>` succeeds. */
     public synchronized void notifyReconfigured() {
         bridgeSupportedAndActive.set(false);
+        lastSuccessfulSyncMs.set(0L);
         if (!running.get()) {
             start();
+        } else {
+            wakeSyncLoop();
+        }
+    }
+
+    private void wakeSyncLoop() {
+        synchronized (wakeLock) {
+            wakeLock.notifyAll();
+        }
+    }
+
+    private void waitOnWakeLock(long delayMs) throws InterruptedException {
+        if (delayMs <= 0L || !running.get()) return;
+        synchronized (wakeLock) {
+            wakeLock.wait(delayMs);
+        }
+    }
+
+    /**
+     * Ensures the paired World's `MinecraftWorldBridge` has a fresh `/mc/sync` heartbeat (and healed endpoint URL)
+     * BEFORE `POST /chat` starts, preventing any post-APK-update or cold-pair race where the World's agent
+     * calls `mc_observe` before `syncLoop` wakes up and erroneously receives a "not connected / run /atm pair" tool error.
+     */
+    public void ensureSyncedBeforeChat() {
+        if (!config.isWorldModeActive()) return;
+        wakeSyncLoop();
+        long now = System.currentTimeMillis();
+        if (bridgeSupportedAndActive.get() && (now - lastSuccessfulSyncMs.get()) < 10_000L) {
+            return;
+        }
+        String base = config.worldEndpoint == null ? "" : config.worldEndpoint.trim().replaceAll("/+$", "");
+        if (base.isEmpty()) return;
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                JsonObject syncBody = buildSyncPayload(0L);
+                HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(base + "/mc/sync"))
+                        .timeout(Duration.ofSeconds(4))
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(syncBody.toString(), StandardCharsets.UTF_8));
+                if (config.worldToken != null && !config.worldToken.isBlank()) {
+                    rb.header("Authorization", "Bearer " + config.worldToken.trim());
+                }
+                HttpResponse<String> resp = HTTP.send(rb.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                int code = resp.statusCode();
+                if (code >= 200 && code < 300) {
+                    lastSuccessfulSyncMs.set(System.currentTimeMillis());
+                    bridgeSupportedAndActive.set(true);
+                    handleSyncResponseBody(base, resp.body());
+                    wakeSyncLoop();
+                    return;
+                }
+                if (attempt == 0 && (code == 404 || code == 408 || code == 502 || code == 503 || code == 504 || (code >= 520 && code <= 530))) {
+                    String switched = PairingResolver.resolveWorkingEndpoint(config, base);
+                    if (switched != null && !switched.isBlank()) {
+                        base = switched.replaceAll("/+$", "");
+                        continue;
+                    }
+                }
+                return;
+            } catch (Exception e) {
+                if (attempt == 0) {
+                    String switched = PairingResolver.resolveWorkingEndpoint(config, base);
+                    if (switched != null && !switched.isBlank()) {
+                        base = switched.replaceAll("/+$", "");
+                        continue;
+                    }
+                }
+                return;
+            }
         }
     }
 
@@ -129,7 +205,7 @@ public final class MinecraftBridgeLink {
             try {
                 if (!config.isWorldModeActive() || serverSupplier.get() == null) {
                     bridgeSupportedAndActive.set(false);
-                    Thread.sleep(2000L);
+                    waitOnWakeLock(2000L);
                     continue;
                 }
 
@@ -149,103 +225,118 @@ public final class MinecraftBridgeLink {
                 try {
                     resp = HTTP.send(rb.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
                 } catch (Exception netEx) {
-                    tryRecoverRotatedTunnel();
+                    if (tryRecoverRotatedTunnel(base)) {
+                        consecutiveFailures = 0;
+                        continue;
+                    }
                     consecutiveFailures++;
-                    Thread.sleep(Math.min(10_000L, 1500L * consecutiveFailures));
+                    waitOnWakeLock(Math.min(10_000L, 1500L * consecutiveFailures));
                     continue;
                 }
 
                 int code = resp.statusCode();
-                if (code == 530 || code == 502 || code == 504) {
-                    tryRecoverRotatedTunnel();
+                if (code == 530 || code == 502 || code == 503 || code == 504 || (code >= 520 && code <= 529)) {
+                    if (tryRecoverRotatedTunnel(base)) {
+                        consecutiveFailures = 0;
+                        continue;
+                    }
                     consecutiveFailures++;
-                    Thread.sleep(Math.min(10_000L, 1500L * consecutiveFailures));
+                    waitOnWakeLock(Math.min(10_000L, 1500L * consecutiveFailures));
                     continue;
                 }
                 if (code == 404) {
-                    // Older World host without `/mc/sync`: fall back quietly to XML-in-chat mode
+                    // Could be either a torn-down Cloudflare Quick Tunnel OR an older World without `/mc/sync`
+                    if (tryRecoverRotatedTunnel(base)) {
+                        consecutiveFailures = 0;
+                        continue;
+                    }
                     bridgeSupportedAndActive.set(false);
-                    Thread.sleep(12_000L);
+                    waitOnWakeLock(12_000L);
                     continue;
                 }
                 if (code < 200 || code >= 300) {
                     bridgeSupportedAndActive.set(false);
                     consecutiveFailures++;
-                    Thread.sleep(Math.min(12_000L, 2000L * consecutiveFailures));
+                    waitOnWakeLock(Math.min(12_000L, 2000L * consecutiveFailures));
                     continue;
                 }
 
                 if (!bridgeSupportedAndActive.getAndSet(true)) {
                     AtmosphereLog.add("[mc-bridge] Connected live playermodel HTTPBridge to World '" + config.worldName + "' (" + base + ").");
                 }
+                lastSuccessfulSyncMs.set(System.currentTimeMillis());
                 consecutiveFailures = 0;
 
-                String raw = resp.body() == null ? "" : resp.body().trim();
-                if (!raw.startsWith("{")) continue;
-                JsonObject reply = JsonParser.parseString(raw).getAsJsonObject();
-
-                // 0. Sync live mental/physical energy from the Android World down into PlayerActionController
-                if (reply.has("energy") && !reply.get("energy").isJsonNull()) {
-                    try {
-                        double remoteEnergy = reply.get("energy").getAsDouble();
-                        AtmospherePlayerEntity botNow = playerSupplier.get();
-                        if (botNow != null && !botNow.isRemoved()) {
-                            botNow.getController().setCurrentEnergy(remoteEnergy);
-                        }
-                    } catch (Exception ignored) {}
-                }
-
-                // 1. Broadcast any direct/autonomous chats queued by the Android World
-                if (reply.has("chats") && reply.get("chats").isJsonArray()) {
-                    for (JsonElement el : reply.getAsJsonArray("chats")) {
-                        String chatMsg = el.getAsString().trim();
-                        if (!chatMsg.isEmpty()) {
-                            lastRemoteCommandAtMs.set(System.currentTimeMillis());
-                            chatBroadcaster.accept(chatMsg);
-                        }
-                    }
-                }
-
-                // 2. Execute any playermodel or JVM container commands queued by the Android World
-                if (reply.has("commands") && reply.get("commands").isJsonArray()) {
-                    JsonArray cmds = reply.getAsJsonArray("commands");
-                    if (!cmds.isEmpty()) {
-                        lastRemoteCommandAtMs.set(System.currentTimeMillis());
-                        AtmospherePlayerEntity liveBot = playerSupplier.get();
-                        if (liveBot != null && !liveBot.isRemoved()) {
-                            liveBot.getController().setThinkingAttention(true, null);
-                        }
-                        JsonArray results = new JsonArray();
-                        for (JsonElement el : cmds) {
-                            if (!el.isJsonObject()) continue;
-                            JsonObject cmdObj = el.getAsJsonObject();
-                            String id = cmdObj.has("id") ? cmdObj.get("id").getAsString() : "";
-                            String tool = cmdObj.has("tool") ? cmdObj.get("tool").getAsString() : "";
-                            JsonObject args = cmdObj.has("args") && cmdObj.get("args").isJsonObject()
-                                    ? cmdObj.getAsJsonObject("args")
-                                    : new JsonObject();
-
-                            AtmosphereLog.add("[bridge->mc] " + tool + "(" + args + ")");
-                            AgentToolkit.ToolResult res = toolkit.executeTool(tool, args);
-
-                            JsonObject resObj = new JsonObject();
-                            resObj.addProperty("id", id);
-                            resObj.addProperty("ok", res.ok());
-                            resObj.addProperty("output", res.output());
-                            results.add(resObj);
-                        }
-                        postResults(base, results);
-                    }
-                }
+                handleSyncResponseBody(base, resp.body());
             } catch (InterruptedException ie) {
                 if (!running.get()) break;
             } catch (Throwable t) {
                 AtmosphereLog.warn("[mc-bridge] Sync warning: " + t.getMessage());
                 try {
-                    Thread.sleep(3000L);
+                    waitOnWakeLock(3000L);
                 } catch (InterruptedException ignored) {
-                    break;
+                    if (!running.get()) break;
                 }
+            }
+        }
+    }
+
+    private void handleSyncResponseBody(String base, String rawBody) {
+        String raw = rawBody == null ? "" : rawBody.trim();
+        if (!raw.startsWith("{")) return;
+        JsonObject reply = JsonParser.parseString(raw).getAsJsonObject();
+
+        // 0. Sync live mental/physical energy from the Android World down into PlayerActionController
+        if (reply.has("energy") && !reply.get("energy").isJsonNull()) {
+            try {
+                double remoteEnergy = reply.get("energy").getAsDouble();
+                AtmospherePlayerEntity botNow = playerSupplier.get();
+                if (botNow != null && !botNow.isRemoved()) {
+                    botNow.getController().setCurrentEnergy(remoteEnergy);
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // 1. Broadcast any direct/autonomous chats queued by the Android World
+        if (reply.has("chats") && reply.get("chats").isJsonArray()) {
+            for (JsonElement el : reply.getAsJsonArray("chats")) {
+                String chatMsg = el.getAsString().trim();
+                if (!chatMsg.isEmpty()) {
+                    lastRemoteCommandAtMs.set(System.currentTimeMillis());
+                    chatBroadcaster.accept(chatMsg);
+                }
+            }
+        }
+
+        // 2. Execute any playermodel or JVM container commands queued by the Android World
+        if (reply.has("commands") && reply.get("commands").isJsonArray()) {
+            JsonArray cmds = reply.getAsJsonArray("commands");
+            if (!cmds.isEmpty()) {
+                lastRemoteCommandAtMs.set(System.currentTimeMillis());
+                AtmospherePlayerEntity liveBot = playerSupplier.get();
+                if (liveBot != null && !liveBot.isRemoved()) {
+                    liveBot.getController().setThinkingAttention(true, null);
+                }
+                JsonArray results = new JsonArray();
+                for (JsonElement el : cmds) {
+                    if (!el.isJsonObject()) continue;
+                    JsonObject cmdObj = el.getAsJsonObject();
+                    String id = cmdObj.has("id") ? cmdObj.get("id").getAsString() : "";
+                    String tool = cmdObj.has("tool") ? cmdObj.get("tool").getAsString() : "";
+                    JsonObject args = cmdObj.has("args") && cmdObj.get("args").isJsonObject()
+                            ? cmdObj.getAsJsonObject("args")
+                            : new JsonObject();
+
+                    AtmosphereLog.add("[bridge->mc] " + tool + "(" + args + ")");
+                    AgentToolkit.ToolResult res = toolkit.executeTool(tool, args);
+
+                    JsonObject resObj = new JsonObject();
+                    resObj.addProperty("id", id);
+                    resObj.addProperty("ok", res.ok());
+                    resObj.addProperty("output", res.output());
+                    results.add(resObj);
+                }
+                postResults(base, results);
             }
         }
     }
@@ -270,13 +361,14 @@ public final class MinecraftBridgeLink {
         }
     }
 
-    private void tryRecoverRotatedTunnel() {
-        String recovered = PairingResolver.recoverRotatedTunnelEndpoint(config.worldToken);
-        if (recovered != null && !recovered.isBlank() && !recovered.equals(config.worldEndpoint)) {
-            AtmosphereLog.add("[mc-bridge] Recovered rotated Quick Tunnel -> " + recovered);
-            config.worldEndpoint = recovered;
-            config.save();
+    private boolean tryRecoverRotatedTunnel(String failedBase) {
+        String normFailed = failedBase == null ? "" : PairingResolver.normalizeEndpointUrl(failedBase);
+        String recovered = PairingResolver.resolveWorkingEndpoint(config, normFailed);
+        if (recovered != null && !recovered.isBlank() && !recovered.equals(normFailed)) {
+            AtmosphereLog.add("[mc-bridge] Auto-switched World endpoint -> " + recovered);
+            return true;
         }
+        return false;
     }
 
     private JsonObject buildSyncPayload(long waitMs) {

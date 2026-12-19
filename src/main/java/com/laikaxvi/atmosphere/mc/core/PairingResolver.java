@@ -33,14 +33,24 @@ import java.util.regex.Pattern;
  */
 public final class PairingResolver {
 
-    public record ResolvedWorld(String endpointUrl, String token, String name) {}
+    public record ResolvedWorld(String endpointUrl, String lanEndpointUrl, String token, String name) {
+        public ResolvedWorld(String endpointUrl, String token, String name) {
+            this(endpointUrl, "", token, name);
+        }
+    }
+
+    public record RecoveredEndpoints(String tunnelUrl, String lanUrl) {}
+
+    private record HealthProbeResult(boolean ok, String publicEndpointUrl, String lanEndpointUrl, String name) {}
 
     private static final HttpClient HTTP_NO_REDIRECT = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
             .followRedirects(HttpClient.Redirect.NEVER)
             .connectTimeout(Duration.ofSeconds(8))
             .build();
 
     private static final HttpClient HTTP_FOLLOW = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
@@ -498,44 +508,231 @@ public final class PairingResolver {
         String name = getStr(obj, "name",
                 getStr(obj, "label",
                         getStr(obj, "n", "Atmosphere World")));
+        String lan = getStr(obj, "lanUrl",
+                getStr(obj, "lanEndpointUrl",
+                        getStr(obj, "lanEndpoint", "")));
+        if (url.isBlank() && !lan.isBlank()) {
+            url = lan;
+        }
         if (url.isBlank()) {
             throw new IllegalArgumentException("Pairing payload missing 'url'");
         }
-        return new ResolvedWorld(normalizeEndpointUrl(url), tok, name);
+        String normUrl = normalizeEndpointUrl(url);
+        String normLan = lan.isBlank() ? "" : normalizeEndpointUrl(lan);
+        if (normLan.equals(normUrl)) normLan = "";
+        return new ResolvedWorld(normUrl, normLan, tok, name);
     }
 
     /**
-     * If a freshly decoded `*.trycloudflare.com` payload points to an older rotated tunnel (`HTTP 530`),
-     * automatically checks the World's HMAC-signed `atmsync-<sha256_24>` beacon on `ntfy.sh`.
+     * Live verification & endpoint selection used by `/atm pair` and short-code expansion:
+     *  1. If `lanEndpointUrl` is present (same Wi-Fi LAN), probes it first (2.0s) — direct LAN gives 1ms latency
+     *     and never breaks when Cloudflare Quick Tunnels rotate or APK updates restart the tunnel.
+     *  2. Probes `endpointUrl` (`/health` with Bearer token, capturing fresh `publicEndpointUrl` / `lanEndpointUrl`).
+     *  3. If neither responds (e.g. cold-start 3s warmup tunnel just recycled, or APK update rotated the tunnel),
+     *     queries the HMAC-signed `atmsync-` beacon on `ntfy.sh` (with 1.5s retry) and probes the recovered URLs.
      */
+    public static ResolvedWorld verifyAndSelectLiveWorld(ResolvedWorld rw) {
+        return maybeRecoverEndpointIfStale(rw);
+    }
+
     private static ResolvedWorld maybeRecoverEndpointIfStale(ResolvedWorld rw) {
-        if (rw.token() == null || rw.token().isBlank() || !rw.endpointUrl().contains(".trycloudflare.com")) {
-            return rw;
-        }
-        try {
-            HttpRequest probe = HttpRequest.newBuilder(URI.create(rw.endpointUrl() + "/health"))
-                    .timeout(Duration.ofSeconds(4))
-                    .GET()
-                    .build();
-            HttpResponse<String> resp = HTTP_FOLLOW.send(probe, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (resp.statusCode() != 530 && resp.statusCode() != 502 && resp.statusCode() != 404) {
-                return rw;
+        if (rw == null) return null;
+        String tok = rw.token() == null ? "" : rw.token().trim();
+        String primary = rw.endpointUrl() == null ? "" : rw.endpointUrl().trim();
+        String lan = rw.lanEndpointUrl() == null ? "" : rw.lanEndpointUrl().trim();
+
+        // 1. Prefer direct LAN endpoint when on the same Wi-Fi network
+        if (!lan.isEmpty()) {
+            HealthProbeResult lanProbe = probeHealthWithAuth(lan, tok, 2200);
+            if (lanProbe.ok()) {
+                String pubBackup = !lanProbe.publicEndpointUrl().isEmpty() ? lanProbe.publicEndpointUrl() : primary;
+                String bestName = !lanProbe.name().isEmpty() ? lanProbe.name() : rw.name();
+                return new ResolvedWorld(lan, pubBackup, tok, bestName);
             }
-        } catch (Exception ignored) {
-            // Tunnel unreachable — try beacon recovery below
         }
-        String recovered = recoverRotatedTunnelEndpoint(rw.token());
-        if (recovered != null && !recovered.isBlank()) {
-            return new ResolvedWorld(recovered, rw.token(), rw.name());
+
+        // 2. Probe primary endpoint
+        if (!primary.isEmpty()) {
+            int timeout = isLoopbackUrl(primary) ? 1200 : 4500;
+            HealthProbeResult priProbe = probeHealthWithAuth(primary, tok, timeout);
+            if (priProbe.ok()) {
+                String freshLan = !priProbe.lanEndpointUrl().isEmpty() ? priProbe.lanEndpointUrl() : lan;
+                // If `/health` advertised a reachable LAN IP on our Wi-Fi, test it quickly so we can upgrade to direct LAN!
+                if (!freshLan.isEmpty() && !freshLan.equals(primary)) {
+                    if (probeHealthWithAuth(freshLan, tok, 1500).ok()) {
+                        return new ResolvedWorld(freshLan, primary, tok, rw.name());
+                    }
+                }
+                return new ResolvedWorld(primary, freshLan, tok, rw.name());
+            }
+        }
+
+        // 3. Primary & LAN both unreachable or rotated (e.g. APK update MY_PACKAGE_REPLACED or 3s warmup recycle):
+        //    query the World's HMAC-SHA256 signed `atmsync-` beacon on ntfy.sh!
+        if (!tok.isEmpty()) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                RecoveredEndpoints rec = recoverRotatedEndpoints(tok);
+                if (rec != null) {
+                    if (!rec.lanUrl().isEmpty() && !isLoopbackUrl(rec.lanUrl())) {
+                        if (probeHealthWithAuth(rec.lanUrl(), tok, 2000).ok()) {
+                            String backup = !rec.tunnelUrl().isEmpty() ? rec.tunnelUrl() : primary;
+                            return new ResolvedWorld(rec.lanUrl(), backup, tok, rw.name());
+                        }
+                    }
+                    if (!rec.tunnelUrl().isEmpty()) {
+                        if (probeHealthWithAuth(rec.tunnelUrl(), tok, 5000).ok() || attempt == 1) {
+                            String backupLan = !rec.lanUrl().isEmpty() ? rec.lanUrl() : lan;
+                            return new ResolvedWorld(rec.tunnelUrl(), backupLan, tok, rw.name());
+                        }
+                    }
+                }
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(1500L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
         }
         return rw;
     }
 
     /**
-     * Queries the World's deterministic `atmsync-<sha256_24>` `ntfy.sh` beacon topic and verifies the
-     * HMAC-SHA256 signature (`HMAC(token, "$url|$ts")`) published by `PairingHelper.publishTunnelBeacon`.
+     * Self-heals `config.worldEndpoint` / `config.worldLanEndpoint` mid-session whenever a `/chat` or `/mc/sync`
+     * request hits a dead/rotated tunnel or unreachable IP after an APK update or Wi-Fi change.
+     * Returns the newly selected working base URL, or null if no alternate live endpoint could be verified.
      */
+    public static String resolveWorkingEndpoint(AtmosphereConfig config, String failedEndpoint) {
+        if (config == null) return null;
+        String tok = config.worldToken == null ? "" : config.worldToken.trim();
+        String curPri = config.worldEndpoint == null ? "" : normalizeEndpointUrl(config.worldEndpoint);
+        String curLan = config.worldLanEndpoint == null ? "" : normalizeEndpointUrl(config.worldLanEndpoint);
+        String failed = failedEndpoint == null ? "" : normalizeEndpointUrl(failedEndpoint);
+
+        // 1. Try stored alternate endpoint (LAN <-> Tunnel) immediately
+        for (String alt : new String[]{curLan, curPri}) {
+            if (!alt.isEmpty() && !alt.equals(failed)) {
+                HealthProbeResult pr = probeHealthWithAuth(alt, tok, 2500);
+                if (pr.ok()) {
+                    promoteWorkingEndpoint(config, alt, alt.equals(curLan) ? curPri : curLan, pr);
+                    return config.worldEndpoint;
+                }
+            }
+        }
+
+        // 2. Query HMAC-signed `atmsync-` beacon on ntfy.sh (recovers new tunnel & LAN IP published after APK updates)
+        if (!tok.isEmpty()) {
+            RecoveredEndpoints rec = recoverRotatedEndpoints(tok);
+            if (rec != null) {
+                if (!rec.lanUrl().isEmpty() && !isLoopbackUrl(rec.lanUrl())) {
+                    HealthProbeResult lanPr = probeHealthWithAuth(rec.lanUrl(), tok, 2200);
+                    if (lanPr.ok()) {
+                        String backup = !rec.tunnelUrl().isEmpty() ? rec.tunnelUrl() : curPri;
+                        promoteWorkingEndpoint(config, rec.lanUrl(), backup, lanPr);
+                        return config.worldEndpoint;
+                    }
+                }
+                if (!rec.tunnelUrl().isEmpty()) {
+                    HealthProbeResult tunPr = probeHealthWithAuth(rec.tunnelUrl(), tok, 5000);
+                    if (tunPr.ok() || !rec.tunnelUrl().equals(failed)) {
+                        String backup = !rec.lanUrl().isEmpty() ? rec.lanUrl() : curLan;
+                        promoteWorkingEndpoint(config, rec.tunnelUrl(), backup, tunPr);
+                        return config.worldEndpoint;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void promoteWorkingEndpoint(
+            AtmosphereConfig config,
+            String livePrimary,
+            String alternateUrl,
+            HealthProbeResult probe
+    ) {
+        config.worldEndpoint = normalizeEndpointUrl(livePrimary);
+        String nextAlt = alternateUrl == null ? "" : normalizeEndpointUrl(alternateUrl);
+        if (probe != null) {
+            if (!probe.lanEndpointUrl().isEmpty() && !probe.lanEndpointUrl().equals(config.worldEndpoint)) {
+                nextAlt = probe.lanEndpointUrl();
+            } else if (!probe.publicEndpointUrl().isEmpty() && !probe.publicEndpointUrl().equals(config.worldEndpoint)) {
+                nextAlt = probe.publicEndpointUrl();
+            }
+        }
+        if (!nextAlt.isEmpty() && !nextAlt.equals(config.worldEndpoint)) {
+            config.worldLanEndpoint = nextAlt;
+        }
+        config.save();
+    }
+
+    private static HealthProbeResult probeHealthWithAuth(String baseUrl, String token, int timeoutMs) {
+        if (baseUrl == null || baseUrl.isBlank()) {
+            return new HealthProbeResult(false, "", "", "");
+        }
+        String clean = normalizeEndpointUrl(baseUrl);
+        try {
+            HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(clean + "/health"))
+                    .timeout(Duration.ofMillis(Math.max(800, timeoutMs)))
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "atmosphere/1.0")
+                    .GET();
+            if (token != null && !token.isBlank()) {
+                rb.header("Authorization", "Bearer " + token.trim());
+            }
+            HttpResponse<String> resp = HTTP_FOLLOW.send(rb.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                String body = resp.body() == null ? "" : resp.body().trim();
+                String pubEp = "";
+                String lanEp = "";
+                String name = "";
+                if (body.startsWith("{")) {
+                    JsonObject obj = JsonParser.parseString(body).getAsJsonObject();
+                    if (!obj.has("ok") || !obj.get("ok").getAsBoolean()) {
+                        return new HealthProbeResult(false, "", "", "");
+                    }
+                    // Guard against phone-minted `http://127.0.0.1:8766` matching an unrelated local node on the PC
+                    if (isLoopbackUrl(clean) && token != null && !token.isBlank() && !obj.has("tunnelStatus")) {
+                        HttpRequest authCheck = HttpRequest.newBuilder(URI.create(clean + "/node-info"))
+                                .timeout(Duration.ofMillis(1200))
+                                .header("Authorization", "Bearer " + token.trim())
+                                .GET()
+                                .build();
+                        HttpResponse<String> authResp = HTTP_FOLLOW.send(authCheck, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                        if (authResp.statusCode() == 401 || authResp.statusCode() == 403) {
+                            return new HealthProbeResult(false, "", "", "");
+                        }
+                    }
+                    String rawPub = getStr(obj, "publicEndpointUrl", "");
+                    String rawLan = getStr(obj, "lanEndpointUrl", "");
+                    if (!rawPub.isEmpty()) pubEp = normalizeEndpointUrl(rawPub);
+                    if (!rawLan.isEmpty()) lanEp = normalizeEndpointUrl(rawLan);
+                    name = getStr(obj, "name", "");
+                }
+                return new HealthProbeResult(true, pubEp, lanEp, name);
+            }
+        } catch (Exception ignored) {}
+        return new HealthProbeResult(false, "", "", "");
+    }
+
+    private static boolean isLoopbackUrl(String url) {
+        String low = url.toLowerCase(Locale.ROOT);
+        return low.startsWith("http://127.0.0.1") || low.startsWith("http://localhost");
+    }
+
     public static String recoverRotatedTunnelEndpoint(String token) {
+        RecoveredEndpoints rec = recoverRotatedEndpoints(token);
+        if (rec == null) return null;
+        return !rec.tunnelUrl().isEmpty() ? rec.tunnelUrl() : (!rec.lanUrl().isEmpty() ? rec.lanUrl() : null);
+    }
+
+    /**
+     * Queries the World's deterministic `atmsync-<sha256_24>` `ntfy.sh` beacon topic and verifies BOTH
+     * HMAC-SHA256 signatures (`sig` for `url` AND `lanSig` for `lanUrl`) published by `PairingHelper.publishTunnelBeacon`.
+     */
+    public static RecoveredEndpoints recoverRotatedEndpoints(String token) {
         if (token == null || token.isBlank()) return null;
         String cleanTok = token.trim();
         try {
@@ -549,7 +746,8 @@ public final class PairingResolver {
             HttpResponse<String> resp = HTTP_FOLLOW.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (resp.statusCode() < 200 || resp.statusCode() >= 300 || resp.body() == null) return null;
 
-            String latestValidUrl = null;
+            String latestValidUrl = "";
+            String latestValidLan = "";
             long latestTs = -1L;
             for (String line : resp.body().split("\\r?\\n")) {
                 String t = line.trim();
@@ -572,10 +770,23 @@ public final class PairingResolver {
                     ) && ts >= latestTs) {
                         latestTs = ts;
                         latestValidUrl = normalizeEndpointUrl(u);
+                        latestValidLan = "";
+                        String lanU = getStr(payload, "lanUrl", "");
+                        String lanS = getStr(payload, "lanSig", "");
+                        if (!lanU.isEmpty() && !lanS.isEmpty()) {
+                            String expectedLanSig = hmacSha256Hex(cleanTok, lanU + "|" + ts);
+                            if (MessageDigest.isEqual(
+                                    expectedLanSig.getBytes(StandardCharsets.UTF_8),
+                                    lanS.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8)
+                            )) {
+                                latestValidLan = normalizeEndpointUrl(lanU);
+                            }
+                        }
                     }
                 } catch (Exception ignored) {}
             }
-            return latestValidUrl;
+            if (latestValidUrl.isEmpty() && latestValidLan.isEmpty()) return null;
+            return new RecoveredEndpoints(latestValidUrl, latestValidLan);
         } catch (Exception ignored) {
             return null;
         }

@@ -91,6 +91,7 @@ public final class AtmosphereMod implements ModInitializer {
                 this::broadcastBotChat
         );
         this.engine.setLiveBridgeActiveSupplier(this.bridgeLink::isBridgeActive);
+        this.engine.setEnsureBridgeReadyHook(this.bridgeLink::ensureSyncedBeforeChat);
         this.autonomyLoop = new ContinuousAutonomyLoop(
                 config,
                 memoryStore,
@@ -205,7 +206,15 @@ public final class AtmosphereMod implements ModInitializer {
         this.lastBroadcastLine = clean;
         this.lastBroadcastAtMs = now;
         String name = config.playerName == null || config.playerName.isBlank() ? "Atmosphere" : config.playerName;
+        boolean isSystemNotice = clean.startsWith("[Atmosphere]");
         srv.execute(() -> {
+            if (isSystemNotice) {
+                srv.getPlayerList().broadcastSystemMessage(
+                        Component.literal(clean).withStyle(ChatFormatting.YELLOW),
+                        false
+                );
+                return;
+            }
             for (String paragraph : clean.split("\n\n+")) {
                 String line = paragraph.trim();
                 if (line.isEmpty()) continue;
@@ -281,8 +290,10 @@ public final class AtmosphereMod implements ModInitializer {
                             src.sendSuccess(() -> Component.literal("[Atmosphere] Resolving pairing code…").withStyle(ChatFormatting.GRAY), false);
                             CompletableFuture.runAsync(() -> {
                                 try {
-                                    PairingResolver.ResolvedWorld rw = PairingResolver.resolve(code);
+                                    PairingResolver.ResolvedWorld parsed = PairingResolver.resolve(code);
+                                    PairingResolver.ResolvedWorld rw = PairingResolver.verifyAndSelectLiveWorld(parsed);
                                     config.worldEndpoint = rw.endpointUrl();
+                                    config.worldLanEndpoint = rw.lanEndpointUrl() == null ? "" : rw.lanEndpointUrl();
                                     config.worldToken = rw.token();
                                     config.worldName = rw.name();
                                     config.backendMode = "world";
@@ -413,8 +424,11 @@ public final class AtmosphereMod implements ModInitializer {
                 bot.getGameProfile().getName(), bot.getX(), bot.getY(), bot.getZ(),
                 bot.getHealth(), bot.getFoodData().getFoodLevel(), bot.getController().activeActivitySummary())
                 : "NOT SPAWNED (run `/atm spawn`)";
+        String lanNote = (config.worldLanEndpoint != null && !config.worldLanEndpoint.isBlank())
+                ? (" [alt: " + config.worldLanEndpoint + "]")
+                : "";
         String backendInfo = config.isWorldModeActive()
-                ? ("Paired World: " + config.worldName + " (" + config.worldEndpoint + ") | HTTPBridge: "
+                ? ("Paired World: " + config.worldName + " (" + config.worldEndpoint + ")" + lanNote + " | HTTPBridge: "
                         + (bridgeLink != null && bridgeLink.isBridgeActive() ? "CONNECTED" : "CONNECTING/FALLBACK"))
                 : ("Standalone: " + config.apiBaseUrl + " | Key: " + (config.apiKey.isBlank() ? "unset" : "configured") + " | Model: " + (config.model.isBlank() ? "auto" : config.model));
         String msg = "[Atmosphere Status]\n"

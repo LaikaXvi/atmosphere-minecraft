@@ -23,6 +23,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -331,5 +333,137 @@ class AtmosphereMinecraftTest {
         assertTrue(compiled.totalBlocks() >= 99, "Expected rich 99+ block cabin blueprint, got " + compiled.totalBlocks());
         var ordered = compiled.orderedWorldPlacements();
         assertEquals(64, ordered.get(0).y(), "Bottom-up build order must start at foundation Y=64");
+    }
+
+    @Test
+    void postApkUpdatePairedChatAutoHealsRotatedTunnelPreSyncsBridgeAndStreamsSse(@TempDir Path tmpDir) throws Exception {
+        // 1. Verify offline 18a3cbe pairing payload preserves both `url` and `lanUrl`
+        String payloadWithLan = "{\"url\":\"https://rotated-old.trycloudflare.com/chat\",\"token\":\"tok_apk_77\","
+                + "\"name\":\"Pixel 9 Pro\",\"lanUrl\":\"http://192.168.1.44:8766\"}";
+        String b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(payloadWithLan.getBytes(StandardCharsets.UTF_8));
+        PairingResolver.ResolvedWorld decoded = PairingResolver.resolve("atmpair://" + b64);
+        assertEquals("https://rotated-old.trycloudflare.com", decoded.endpointUrl());
+        assertEquals("http://192.168.1.44:8766", decoded.lanEndpointUrl());
+        assertEquals("tok_apk_77", decoded.token());
+
+        // 2. Simulate post-APK-update state: old Quick Tunnel returns HTTP 530 while live LAN World serves /health, /mc/sync, and SSE /chat
+        HttpServer staleTunnel = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        HttpServer liveLanWorld = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String staleBase = "http://127.0.0.1:" + staleTunnel.getAddress().getPort();
+        String liveLanBase = "http://127.0.0.1:" + liveLanWorld.getAddress().getPort();
+
+        AtomicBoolean syncArrivedBeforeChat = new AtomicBoolean(false);
+        AtomicInteger syncCount = new AtomicInteger(0);
+        AtomicBoolean sawSseAcceptHeader = new AtomicBoolean(false);
+
+        try {
+            staleTunnel.createContext("/", ex -> {
+                byte[] err = "Cloudflare Tunnel 530: origin rotated".getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(530, err.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(err);
+                }
+            });
+
+            liveLanWorld.createContext("/health", ex -> {
+                String auth = ex.getRequestHeaders().getFirst("Authorization");
+                boolean authed = "Bearer tok_apk_77".equals(auth);
+                String bodyStr = authed
+                        ? ("{\"ok\":true,\"tunnelStatus\":\"Running\",\"lanEndpointUrl\":\"" + liveLanBase + "\"}")
+                        : "{\"ok\":true}";
+                byte[] body = bodyStr.getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, body.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(body);
+                }
+            });
+
+            liveLanWorld.createContext("/mc/sync", ex -> {
+                syncCount.incrementAndGet();
+                byte[] resp = "{\"ok\":true,\"commands\":[],\"chats\":[],\"energy\":0.88}".getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, resp.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(resp);
+                }
+            });
+
+            liveLanWorld.createContext("/chat", ex -> {
+                if (syncCount.get() > 0) {
+                    syncArrivedBeforeChat.set(true);
+                }
+                String accept = ex.getRequestHeaders().getFirst("Accept");
+                if (accept != null && accept.contains("text/event-stream")) {
+                    sawSseAcceptHeader.set(true);
+                }
+                String reqStr = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(reqStr.contains("[Minecraft 1.21.1 Live Session]"),
+                        "Expected pre-chat /mc/sync to activate liveRpcBridge mode before /chat, got: " + reqStr);
+
+                String ssePayload = ": connected\n\n"
+                        + "data: {\"followup\":\"Scanning the oak forest nearby…\"}\n\n"
+                        + ": keepalive\n\n"
+                        + "data: {\"delta\":\"I see you! \"}\n\n"
+                        + "data: {\"reply\":\"I see you! Let's build that cabin together.\"}\n\n"
+                        + "data: [DONE]\n\n";
+                byte[] bytes = ssePayload.getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "text/event-stream; charset=utf-8");
+                ex.sendResponseHeaders(200, bytes.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(bytes);
+                }
+            });
+
+            staleTunnel.start();
+            liveLanWorld.start();
+
+            // Also verify `verifyAndSelectLiveWorld` switches away from dead 530 primary to live LAN endpoint during `/atm pair`
+            PairingResolver.ResolvedWorld verifiedAtPair = PairingResolver.verifyAndSelectLiveWorld(
+                    new PairingResolver.ResolvedWorld(staleBase, liveLanBase, "tok_apk_77", "Pixel 9 Pro")
+            );
+            assertEquals(liveLanBase, verifiedAtPair.endpointUrl(), "verifyAndSelectLiveWorld must prefer live LAN over 530 stale tunnel");
+
+            // Now test an ALREADY-PAIRED session whose primary endpoint went stale (530) after an APK update!
+            AtmosphereConfig cfg = AtmosphereConfig.load(tmpDir.resolve("atmosphere.json"));
+            cfg.backendMode = "world";
+            cfg.worldEndpoint = staleBase;
+            cfg.worldLanEndpoint = liveLanBase;
+            cfg.worldToken = "tok_apk_77";
+            cfg.worldName = "Pixel 9 Pro";
+            cfg.save();
+
+            AgentMemoryStore store = new AgentMemoryStore(tmpDir.resolve("atmosphere"));
+            JvmContainerBridge jvm = new JvmContainerBridge();
+            List<String> broadcast = new ArrayList<>();
+            AgentToolkit tk = new AgentToolkit(cfg, store, jvm, () -> null, () -> null, broadcast::add);
+            AtmosphereAgentEngine eng = new AtmosphereAgentEngine(cfg, tk);
+            MinecraftBridgeLink bridge = new MinecraftBridgeLink(cfg, tk, () -> null, () -> null, broadcast::add);
+            // Note: bridge.isBridgeActive() checks `running && isWorldModeActive()`, so start bridge (with null server, syncLoop idles while ensureSyncedBeforeChat performs pre-chat sync!)
+            bridge.start();
+            try {
+                eng.setLiveBridgeActiveSupplier(bridge::isBridgeActive);
+                eng.setEnsureBridgeReadyHook(bridge::ensureSyncedBeforeChat);
+
+                AtmosphereAgentEngine.TurnOutcome out = eng.runTurn(
+                        "[Minecraft In-Game Chat from Layla]: hey are you still connected after the update?",
+                        true,
+                        () -> false,
+                        broadcast::add
+                );
+
+                assertFalse(out.hadError(), "Paired chat should seamlessly failover & stream SSE without error, got: " + out.reply());
+                assertEquals("I see you! Let's build that cabin together.", out.reply());
+                assertEquals(liveLanBase, cfg.worldEndpoint, "worldEndpoint must auto-heal to live endpoint and persist");
+                assertTrue(syncArrivedBeforeChat.get(), "/mc/sync heartbeat MUST arrive before /chat so Android MinecraftWorldBridge.isConnected() is true");
+                assertTrue(sawSseAcceptHeader.get(), "/chat request MUST advertise Accept: text/event-stream");
+                assertTrue(broadcast.contains("Scanning the oak forest nearby…"), "SSE followup frame must stream to in-game chat");
+            } finally {
+                bridge.stop();
+            }
+        } finally {
+            staleTunnel.stop(0);
+            liveLanWorld.stop(0);
+        }
     }
 }

@@ -26,6 +26,7 @@ public final class AtmosphereConfig {
     public String model = "";
 
     public String worldEndpoint = "";
+    public String worldLanEndpoint = "";
     public String worldToken = "";
     public String worldName = "";
     public String worldConversationId = "minecraft_world";
@@ -59,6 +60,7 @@ public final class AtmosphereConfig {
                 if (obj.has("apiKey")) cfg.apiKey = obj.get("apiKey").getAsString();
                 if (obj.has("model")) cfg.model = obj.get("model").getAsString();
                 if (obj.has("worldEndpoint")) cfg.worldEndpoint = obj.get("worldEndpoint").getAsString();
+                if (obj.has("worldLanEndpoint")) cfg.worldLanEndpoint = obj.get("worldLanEndpoint").getAsString();
                 if (obj.has("worldToken")) cfg.worldToken = obj.get("worldToken").getAsString();
                 if (obj.has("worldName")) cfg.worldName = obj.get("worldName").getAsString();
                 if (obj.has("worldConversationId")) cfg.worldConversationId = obj.get("worldConversationId").getAsString();
@@ -89,6 +91,7 @@ public final class AtmosphereConfig {
             obj.addProperty("apiKey", apiKey);
             obj.addProperty("model", model);
             obj.addProperty("worldEndpoint", worldEndpoint);
+            obj.addProperty("worldLanEndpoint", worldLanEndpoint);
             obj.addProperty("worldToken", worldToken);
             obj.addProperty("worldName", worldName);
             obj.addProperty("worldConversationId", worldConversationId);

@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 /**
  * Uncapped continuous agent execution engine supporting BOTH:
@@ -49,8 +50,9 @@ public final class AtmosphereAgentEngine {
     ) {}
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
             .followRedirects(HttpClient.Redirect.NORMAL)
-            .connectTimeout(Duration.ofSeconds(20))
+            .connectTimeout(Duration.ofSeconds(15))
             .build();
 
     private final AtmosphereConfig config;
@@ -58,6 +60,7 @@ public final class AtmosphereAgentEngine {
     private final ArrayDeque<JsonObject> conversationHistory = new ArrayDeque<>();
     private volatile boolean useCompatXmlTools = false;
     private volatile BooleanSupplier liveBridgeActiveSupplier = () -> false;
+    private volatile Runnable ensureBridgeReadyHook = () -> {};
 
     public AtmosphereAgentEngine(AtmosphereConfig config, AgentToolkit toolkit) {
         this.config = config;
@@ -66,6 +69,10 @@ public final class AtmosphereAgentEngine {
 
     public void setLiveBridgeActiveSupplier(BooleanSupplier supplier) {
         this.liveBridgeActiveSupplier = supplier != null ? supplier : () -> false;
+    }
+
+    public void setEnsureBridgeReadyHook(Runnable hook) {
+        this.ensureBridgeReadyHook = hook != null ? hook : () -> {};
     }
 
     public synchronized void clearHistory() {
@@ -295,6 +302,9 @@ public final class AtmosphereAgentEngine {
             BooleanSupplier isCancelled,
             Consumer<String> onFollowupMessage
     ) {
+        try {
+            ensureBridgeReadyHook.run();
+        } catch (Exception ignored) {}
         boolean liveRpcBridge = liveBridgeActiveSupplier.getAsBoolean();
         String promptToSend = liveRpcBridge
                 ? "[Minecraft 1.21.1 Live Session]\n" + initialPrompt
@@ -302,10 +312,12 @@ public final class AtmosphereAgentEngine {
         int totalTools = 0;
         String finalReply = "";
         Map<String, Integer> failedCounts = new HashMap<>();
+        int failoverAttempts = 0;
 
         while (!isCancelled.getAsBoolean()) {
+            String baseEndpoint = config.worldEndpoint == null ? "" : config.worldEndpoint.trim().replaceAll("/+$", "");
             try {
-                String url = config.worldEndpoint.replaceAll("/+$", "") + "/chat";
+                String url = baseEndpoint + "/chat";
                 JsonObject payload = new JsonObject();
                 JsonArray messagesArr = new JsonArray();
                 JsonObject userMsgObj = new JsonObject();
@@ -321,36 +333,48 @@ public final class AtmosphereAgentEngine {
                 HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(url))
                         .timeout(Duration.ofMinutes(3))
                         .header("Content-Type", "application/json")
+                        .header("Accept", "text/event-stream, application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8));
                 if (config.worldToken != null && !config.worldToken.isBlank()) {
                     rb.header("Authorization", "Bearer " + config.worldToken.trim());
                 }
-                HttpResponse<String> resp;
+
+                HttpResponse<Stream<String>> resp;
                 try {
-                    resp = HTTP.send(rb.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                    resp = HTTP.send(rb.build(), HttpResponse.BodyHandlers.ofLines());
                 } catch (Exception netEx) {
-                    String recovered = PairingResolver.recoverRotatedTunnelEndpoint(config.worldToken);
-                    if (recovered != null && !recovered.equals(config.worldEndpoint)) {
-                        AtmosphereLog.add("[world] Recovered rotated Quick Tunnel -> " + recovered);
-                        config.worldEndpoint = recovered;
-                        config.save();
-                        continue;
+                    if (failoverAttempts < 2) {
+                        failoverAttempts++;
+                        String switched = PairingResolver.resolveWorkingEndpoint(config, baseEndpoint);
+                        if (switched != null && !switched.isBlank()) {
+                            AtmosphereLog.add("[world] Auto-healed paired World endpoint -> " + switched);
+                            continue;
+                        }
                     }
                     throw netEx;
                 }
-                if (resp.statusCode() == 530 || resp.statusCode() == 502 || resp.statusCode() == 504) {
-                    String recovered = PairingResolver.recoverRotatedTunnelEndpoint(config.worldToken);
-                    if (recovered != null && !recovered.equals(config.worldEndpoint)) {
-                        AtmosphereLog.add("[world] Quick Tunnel rotated (HTTP " + resp.statusCode() + "); updated endpoint -> " + recovered);
-                        config.worldEndpoint = recovered;
-                        config.save();
+
+                int code = resp.statusCode();
+                if ((code == 404 || code == 408 || code == 502 || code == 503 || code == 504 || (code >= 520 && code <= 530))
+                        && failoverAttempts < 2) {
+                    try (Stream<String> ignored = resp.body()) {
+                        // close response body stream before failover retry
+                    } catch (Exception ignored) {}
+                    failoverAttempts++;
+                    String switched = PairingResolver.resolveWorkingEndpoint(config, baseEndpoint);
+                    if (switched != null && !switched.isBlank()) {
+                        AtmosphereLog.add("[world] World endpoint rotated (HTTP " + code + "); switched -> " + switched);
                         continue;
                     }
                 }
-                if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                    // Fallback automatically to standalone if configured!
+
+                if (code < 200 || code >= 300) {
+                    String errBody = "";
+                    try (Stream<String> errLines = resp.body()) {
+                        errBody = errLines.limit(6).reduce("", (a, b) -> a + " " + b).trim();
+                    } catch (Exception ignored) {}
                     if (config.isStandaloneConfigured()) {
-                        AtmosphereLog.warn("Paired World returned HTTP " + resp.statusCode() + "; falling back to standalone endpoint.");
+                        AtmosphereLog.warn("Paired World returned HTTP " + code + "; falling back to standalone endpoint.");
                         String prevMode = config.backendMode;
                         config.backendMode = "standalone";
                         try {
@@ -359,11 +383,17 @@ public final class AtmosphereAgentEngine {
                             config.backendMode = prevMode;
                         }
                     }
-                    return new TurnOutcome("Paired World HTTP " + resp.statusCode(), totalTools, true);
+                    if (code == 401) {
+                        return new TurnOutcome("[Atmosphere] Paired World rejected token (HTTP 401) — tap Refresh Code on your Android node and run `/atm pair <code>`.", totalTools, true);
+                    }
+                    String detail = errBody.isEmpty() ? "" : (" — " + (errBody.length() > 140 ? errBody.substring(0, 140) : errBody));
+                    return new TurnOutcome("[Atmosphere] Paired World returned HTTP " + code + " (" + baseEndpoint + ")" + detail, totalTools, true);
                 }
 
-                String rawBody = resp.body() == null ? "" : resp.body().trim();
-                String replyText = extractWorldReply(rawBody, onFollowupMessage);
+                String replyText;
+                try (Stream<String> lineStream = resp.body()) {
+                    replyText = consumeWorldSseOrJsonStream(lineStream, onFollowupMessage);
+                }
                 List<AgentToolkit.ToolCall> localCalls = toolkit.parseFallbackToolCalls(replyText);
                 if (localCalls.isEmpty()) {
                     finalReply = AgentMemoryStore.normalizeLegibleFormatting(
@@ -391,34 +421,81 @@ public final class AtmosphereAgentEngine {
                 }
                 promptToSend = resultsBatch + "Continue with your next Minecraft/JVM action or give your natural in-game chat response.";
             } catch (Exception e) {
-                return new TurnOutcome("Paired World error: " + e.getMessage(), totalTools, true);
+                if (failoverAttempts < 2) {
+                    failoverAttempts++;
+                    String switched = PairingResolver.resolveWorkingEndpoint(config, baseEndpoint);
+                    if (switched != null && !switched.isBlank()) {
+                        AtmosphereLog.add("[world] Stream interrupted; switched paired endpoint -> " + switched);
+                        continue;
+                    }
+                }
+                String reason = e.getMessage() != null && !e.getMessage().isBlank()
+                        ? e.getMessage()
+                        : e.getClass().getSimpleName();
+                AtmosphereLog.warn("Paired World connection error (" + baseEndpoint + "): " + reason);
+                return new TurnOutcome("[Atmosphere] Could not reach paired World '" + config.worldName + "' at " + baseEndpoint
+                        + " (" + reason + "). Ensure Host This World is running on your phone or re-pair with `/atm pair <code>`.", totalTools, true);
             }
         }
         return new TurnOutcome(finalReply, totalTools, false);
     }
 
-    private String extractWorldReply(String body, Consumer<String> onFollowup) {
-        if (body.startsWith("{")) {
-            JsonObject obj = JsonParser.parseString(body).getAsJsonObject();
-            if (obj.has("reply")) return obj.get("reply").getAsString();
-        }
+    private String consumeWorldSseOrJsonStream(Stream<String> lines, Consumer<String> onFollowup) {
         StringBuilder deltas = new StringBuilder();
+        StringBuilder rawNonSse = new StringBuilder();
         String explicitReply = "";
-        for (String line : body.split("\n")) {
+        String sseError = "";
+        boolean sawSseData = false;
+
+        for (String line : (Iterable<String>) lines::iterator) {
             String t = line.trim();
-            if (!t.startsWith("data:")) continue;
+            if (t.isEmpty() || t.startsWith(":")) continue;
+            if (!t.startsWith("data:")) {
+                if (!sawSseData && rawNonSse.length() < 256_000) {
+                    rawNonSse.append(t).append('\n');
+                }
+                continue;
+            }
+            sawSseData = true;
             String data = t.substring(5).trim();
             if (data.isEmpty() || "[DONE]".equals(data)) continue;
             try {
                 JsonObject ev = JsonParser.parseString(data).getAsJsonObject();
-                if (ev.has("followup") && onFollowup != null) {
-                    onFollowup.accept(ev.get("followup").getAsString());
+                if (ev.has("followup") && !ev.get("followup").isJsonNull() && onFollowup != null) {
+                    String f = ev.get("followup").getAsString().trim();
+                    if (!f.isEmpty()) onFollowup.accept(f);
                 }
-                if (ev.has("delta")) deltas.append(ev.get("delta").getAsString());
-                if (ev.has("reply")) explicitReply = ev.get("reply").getAsString();
+                if (ev.has("delta") && !ev.get("delta").isJsonNull()) {
+                    deltas.append(ev.get("delta").getAsString());
+                }
+                if (ev.has("reply") && !ev.get("reply").isJsonNull()) {
+                    explicitReply = ev.get("reply").getAsString();
+                }
+                if (ev.has("error") && !ev.get("error").isJsonNull()) {
+                    sseError = ev.get("error").getAsString();
+                }
             } catch (Exception ignored) {}
         }
-        return !explicitReply.isBlank() ? explicitReply : deltas.toString();
+
+        if (!sawSseData) {
+            String raw = rawNonSse.toString().trim();
+            if (raw.startsWith("{")) {
+                try {
+                    JsonObject obj = JsonParser.parseString(raw).getAsJsonObject();
+                    if (obj.has("reply") && !obj.get("reply").isJsonNull()) {
+                        return obj.get("reply").getAsString();
+                    }
+                    if (obj.has("error") && !obj.get("error").isJsonNull()) {
+                        return "[Atmosphere] Paired World error: " + obj.get("error").getAsString();
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+        String resolved = !explicitReply.isBlank() ? explicitReply : deltas.toString();
+        if (resolved.isBlank() && !sseError.isBlank()) {
+            return "[Atmosphere] Paired World error: " + sseError;
+        }
+        return resolved;
     }
 
     private CompletionTurn callOpenAiEndpoint(
